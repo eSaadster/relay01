@@ -18,6 +18,7 @@ import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { Type } from "@sinclair/typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DurableFlags,
   DurableRouting,
   readDurableFlags,
   SessionMap,
@@ -174,7 +175,10 @@ async function startRelay(
   web: FakeWeb,
   tools: AgentTool<any>[] = [],
 ) {
-  const relay = new DurableSlack(new Set(["#ops", "@alice"]), stateDir);
+  const relay = new DurableSlack(
+    new DurableFlags(new Set(["#ops", "@alice"])),
+    stateDir,
+  );
   await relay.start({
     web: web as unknown as SlackWeb,
     getApiKey: async () => "test-key",
@@ -384,11 +388,13 @@ describe("DurableSlack", () => {
     const stateDir = tempDir();
     put(join(slackBase, "#plain/.env"), "PI_AGENT_MODEL=x\n");
 
-    expect(DurableSlack.fromEnv({ slackBase, stateDir })).toBeUndefined();
+    expect(
+      DurableSlack.fromEnv({ slackBase, stateDir, channels: false }),
+    ).toBeUndefined();
     expect(readdirSync(stateDir)).toEqual([]);
     expect(
       new DurableRouting(
-        readDurableFlags(slackBase),
+        readDurableFlags(slackBase, false),
         new SessionMap(null),
       ).route({ channel: "C5", user: "U5", isDm: false, folder: "#plain" }),
     ).toBe("legacy");

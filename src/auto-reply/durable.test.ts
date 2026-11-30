@@ -23,6 +23,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type ChatRuntime,
   DurableHost,
+  DurableFlags,
   DurableRouting,
   RefusedSession,
   readDurableFlags,
@@ -271,10 +272,10 @@ describe("DurableHost", () => {
     put(join(slackBase, "@unknown/.env"), "USE_DURABLE=true\n");
     put(join(slackBase, "#plain/.env"), "PI_AGENT_MODEL=x\n");
     const routing = new DurableRouting(
-      readDurableFlags(slackBase),
+      readDurableFlags(slackBase, false),
       second.sessions,
     );
-    expect([...routing.flagged].sort()).toEqual(["#flagged", "@unknown"]);
+    expect([...routing.flagged.on].sort()).toEqual(["#flagged", "@unknown"]);
     expect(
       routing.route({
         channel: "D9",
@@ -307,6 +308,19 @@ describe("DurableHost", () => {
         folder: "@unknown",
       }),
     ).toBe("refused");
+  });
+
+  it("puts every channel on durable by default unless it opts out", () => {
+    const slackBase = tempDir();
+    put(join(slackBase, "#off/.env"), "USE_DURABLE=false\n");
+    put(join(slackBase, "@alice/.env"), "PI_AGENT_MODEL=x\n");
+    const flags = readDurableFlags(slackBase, true);
+    expect(flags.wants("#brand-new")).toBe(true);
+    expect(flags.wants("#off")).toBe(false);
+    expect(flags.wants("@alice")).toBe(false);
+    expect(new DurableFlags(new Set(), new Set(), false).wants("#x")).toBe(
+      false,
+    );
   });
 
   it("resumes a run after the harness is closed and reopened mid-run", async () => {

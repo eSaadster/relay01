@@ -200,32 +200,67 @@ export class StreamedReplies {
   }
 }
 
-export function readDurableFlags(slackBase: string = SLACK_BASE): Set<string> {
-  const flagged = new Set<string>();
-  let folders: string[];
+export class DurableFlags {
+  constructor(
+    readonly on: ReadonlySet<string> = new Set(),
+    readonly off: ReadonlySet<string> = new Set(),
+    readonly channels = false,
+  ) {}
+
+  wants(folder: string): boolean {
+    if (this.off.has(folder)) return false;
+    return this.on.has(folder) || (this.channels && folder.startsWith("#"));
+  }
+
+  mayInclude(isDm: boolean): boolean {
+    if (!isDm && this.channels) return true;
+    const prefix = isDm ? "@" : "#";
+    return [...this.on].some((folder) => folder.startsWith(prefix));
+  }
+
+  get any(): boolean {
+    return this.channels || this.on.size > 0;
+  }
+
+  describe(): string {
+    const parts = [...this.on];
+    if (this.channels)
+      parts.unshift(
+        `all channels${this.off.size ? ` except ${[...this.off].join(", ")}` : ""}`,
+      );
+    return parts.join(", ") || "none";
+  }
+}
+
+export function readDurableFlags(
+  slackBase: string = SLACK_BASE,
+  channels = process.env.DURABLE_CHANNELS !== "false",
+): DurableFlags {
+  const on = new Set<string>();
+  const off = new Set<string>();
+  let folders: string[] = [];
   try {
     folders = readdirSync(slackBase, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name);
-  } catch {
-    return flagged;
-  }
+  } catch {}
   for (const folder of folders) {
     const file = path.join(slackBase, folder, ".env");
     if (!existsSync(file)) continue;
     try {
-      if (dotenv.parse(readFileSync(file)).USE_DURABLE === "true")
-        flagged.add(folder);
+      const flag = dotenv.parse(readFileSync(file)).USE_DURABLE;
+      if (flag === "true") on.add(folder);
+      else if (flag === "false") off.add(folder);
     } catch (err) {
       console.warn(`[durable] Could not read ${file}: ${err}`);
     }
   }
-  return flagged;
+  return new DurableFlags(on, off, channels);
 }
 
 export class DurableRouting {
   constructor(
-    readonly flagged: ReadonlySet<string>,
+    readonly flagged: DurableFlags,
     private sessions: SessionMap,
   ) {}
 
@@ -234,10 +269,10 @@ export class DurableRouting {
     try {
       key = sessionKey(target);
     } catch {
-      return this.flagged.has(target.folder) ? "refused" : "legacy";
+      return this.flagged.wants(target.folder) ? "refused" : "legacy";
     }
     if (this.sessions.get(key)) return "durable";
-    if (!this.flagged.has(target.folder)) return "legacy";
+    if (!this.flagged.wants(target.folder)) return "legacy";
     return isFallbackFolder(target.folder, target.user) ? "refused" : "durable";
   }
 }

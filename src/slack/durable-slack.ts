@@ -15,6 +15,7 @@ import {
   type ChatRuntime,
   DELIVERED_KIND,
   DurableHost,
+  DurableFlags,
   DurableRouting,
   type DurableSetup,
   defaultStateDir,
@@ -159,17 +160,17 @@ export class DurableSlack implements DurableIntake {
   private owners = new Map<string, string>();
 
   constructor(
-    readonly flags: ReadonlySet<string>,
+    readonly flags: DurableFlags,
     readonly stateDir: string = defaultStateDir(),
   ) {}
 
   static fromEnv(
-    options: { slackBase?: string; stateDir?: string } = {},
+    options: { slackBase?: string; stateDir?: string; channels?: boolean } = {},
   ): DurableSlack | undefined {
-    const flags = readDurableFlags(options.slackBase);
+    const flags = readDurableFlags(options.slackBase, options.channels);
     const stateDir = options.stateDir ?? defaultStateDir();
     const known = new SessionMap(join(stateDir, SESSIONS_FILE)).keys();
-    if (flags.size === 0 && known.length === 0) return undefined;
+    if (!flags.any && known.length === 0) return undefined;
     return new DurableSlack(flags, stateDir);
   }
 
@@ -211,7 +212,7 @@ export class DurableSlack implements DurableIntake {
     void this.harvester.startup();
     const interrupted = [...pending.values()].reduce((n, s) => n + s.size, 0);
     console.log(
-      `[durable] Ready: ${keys.length} conversation(s), ${interrupted} interrupted input(s); flagged: ${[...this.flags].join(", ") || "none"}`,
+      `[durable] Ready: ${keys.length} conversation(s), ${interrupted} interrupted input(s); durable: ${this.flags.describe()}`,
     );
   }
 
@@ -353,7 +354,8 @@ export class DurableSlack implements DurableIntake {
           folder: entry.folder,
         };
     } else {
-      if (!this.flags.has(folder) || isFallbackFolder(folder)) return undefined;
+      if (!this.flags.wants(folder) || isFallbackFolder(folder))
+        return undefined;
       target = await deps.resolveFolder(folder);
       if (!target) {
         console.error(
@@ -398,8 +400,7 @@ export class DurableSlack implements DurableIntake {
   }
 
   private mayBeFlagged(isDm: boolean): boolean {
-    const prefix = isDm ? "@" : "#";
-    return [...this.flags].some((folder) => folder.startsWith(prefix));
+    return this.flags.mayInclude(isDm);
   }
 
   private attach(
