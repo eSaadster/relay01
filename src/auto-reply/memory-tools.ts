@@ -14,6 +14,7 @@
 // Gated behind USE_MEMORY_TOOLS=true. The definitions are always registered
 // so tool-name sets stay stable across restarts; only execution is gated.
 
+import { createHash } from "node:crypto";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Type } from "@sinclair/typebox";
 
@@ -176,7 +177,7 @@ export function createMemoryWriteTool(
     description:
       "Propose durable facts for shared memory. Facts enter a review inbox and are merged into memory by a later consolidation pass, so they will not appear immediately. Use only for information that stays true across sessions — not one-off tasks or session chatter.",
     parameters: memoryWriteSchema,
-    execute: async (_id, params): Promise<AgentToolResult<undefined>> => {
+    execute: async (toolCallId, params): Promise<AgentToolResult<undefined>> => {
       if (!enabled()) return text(DISABLED_MESSAGE);
 
       const facts = params.facts
@@ -194,6 +195,7 @@ export function createMemoryWriteTool(
 
       const timestamp = new Date().toISOString();
       const proposals = facts.map((t) => ({
+        id: `${toolCallId}:${createHash("sha1").update(t).digest("hex").slice(0, 12)}`,
         text: t,
         sourceSession: ctx.sessionName,
         timestamp,

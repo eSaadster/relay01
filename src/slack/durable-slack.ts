@@ -33,6 +33,7 @@ import {
   type ToolActivity,
   type WaitInput,
 } from "../auto-reply/durable.js";
+import { Harvester } from "../auto-reply/durable-harvest.js";
 import { recordUserIdentity } from "../auto-reply/memory-store.js";
 import { formatToolName } from "../auto-reply/pi-agent.js";
 import {
@@ -147,6 +148,7 @@ type Deliveries = { delivered: Set<string>; placeholders: Map<string, string> };
 export class DurableSlack implements DurableIntake {
   private host?: DurableHost;
   private routing?: DurableRouting;
+  private harvester?: Harvester;
   private deps?: DurableSlackDeps;
   private streamed = new StreamedReplies(null);
   private opening = new Map<string, Promise<ChatRuntime>>();
@@ -205,6 +207,8 @@ export class DurableSlack implements DurableIntake {
       }
     }
     await host.resume();
+    this.harvester = new Harvester(host);
+    void this.harvester.startup();
     const interrupted = [...pending.values()].reduce((n, s) => n + s.size, 0);
     console.log(
       `[durable] Ready: ${keys.length} conversation(s), ${interrupted} interrupted input(s); flagged: ${[...this.flags].join(", ") || "none"}`,
@@ -212,6 +216,7 @@ export class DurableSlack implements DurableIntake {
   }
 
   async close() {
+    await this.harvester?.close();
     await this.host?.close();
   }
 
@@ -658,6 +663,7 @@ export class DurableSlack implements DurableIntake {
     for (const id of [requestId, ...also])
       await runtime.record(DELIVERED_KIND, defined({ requestId: id, ts }));
     this.streamed.delete(requestId);
+    this.harvester?.touch(runtime.key);
   }
 
   private async deliverUndelivered(key: string) {

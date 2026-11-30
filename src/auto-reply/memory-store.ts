@@ -228,6 +228,7 @@ export function consolidateThreshold(scope: MemoryScope): number {
 // ============================================================================
 
 export interface ProposedFact {
+  id?: string;
   text: string;
   sourceSession: string; // "@username" or "#channelname"
   timestamp: string; // ISO 8601
@@ -256,12 +257,36 @@ async function proposeFacts(scope: MemoryScope, facts: ProposedFact[]): Promise<
   const clean = facts.filter((f) => f.text.trim());
   if (clean.length === 0) return;
 
-  await withScopeLock(scope, async () => {
+  const added = await withScopeLock(scope, async () => {
+    const seen = clean.some((f) => f.id) ? await proposalIds(scope) : new Set<string>();
+    const fresh = clean.filter((f) => !f.id || !seen.has(f.id));
+    if (fresh.length === 0) return 0;
     await fs.mkdir(scopeDir(scope), { recursive: true });
-    const lines = clean.map((f) => JSON.stringify(f)).join("\n") + "\n";
+    const lines = fresh.map((f) => JSON.stringify(f)).join("\n") + "\n";
     await fs.appendFile(pendingPath(scope), lines, "utf-8");
+    return fresh.length;
   });
-  logVerbose(`[memory-store] Proposed ${clean.length} fact(s) to ${scopeKey(scope)} inbox`);
+  logVerbose(`[memory-store] Proposed ${added} fact(s) to ${scopeKey(scope)} inbox`);
+}
+
+async function proposalIds(scope: MemoryScope): Promise<Set<string>> {
+  const ids = new Set<string>();
+  for (const file of [pendingPath(scope), archivePath(scope)]) {
+    let content: string;
+    try {
+      content = await fs.readFile(file, "utf-8");
+    } catch {
+      continue;
+    }
+    for (const line of content.split("\n")) {
+      if (!line.includes('"id"')) continue;
+      try {
+        const id = (JSON.parse(line) as ProposedFact).id;
+        if (typeof id === "string") ids.add(id);
+      } catch {}
+    }
+  }
+  return ids;
 }
 
 export async function proposeGlobalFacts(facts: ProposedFact[]): Promise<void> {

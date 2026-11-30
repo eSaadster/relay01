@@ -54,8 +54,9 @@ function formatMessagesForSummary(messages: Message[]): string {
 function buildSummarizerPrompt(
   messages: Message[],
   existingScratchpad: Scratchpad | null,
-  options: { isDm?: boolean } = {},
+  options: SummarizeOptions = {},
 ): string {
+  const promoteGlobal = options.promoteGlobal ?? true;
   const existingCritical = existingScratchpad?.critical?.length
     ? existingScratchpad.critical.map((c) => `- ${c}`).join("\n")
     : "None";
@@ -82,11 +83,11 @@ ${conversationText}
 ## critical
 - <important fact, preference, or action item>
 - ...
-
+${promoteGlobal ? `
 ## promote
 - <fact that matters beyond this session>
 - ...
-${options.isDm ? `
+` : ""}${options.isDm ? `
 ## promote-user
 - <durable fact about this user>
 - ...
@@ -94,8 +95,7 @@ ${options.isDm ? `
 ## Rules:
 - summary: Main topics discussed, decisions made, problems solved (max 10 items)
 - critical: User's personal details, explicit memory requests ("remember this"), preferences, action items (max 20 items)
-- promote: Facts useful across ALL sessions of this assistant — team-wide decisions, dates/deadlines, infrastructure or process changes, explicit "everyone should know" requests (max 5 items). Be conservative: personal preferences, private details, and session-specific chatter do NOT belong here. Leave the section empty if nothing qualifies.
-${options.isDm ? '- promote-user: Durable facts about the user themself — role, expertise, long-term preferences, ongoing projects (max 5 items). These persist even if the session history is cleared. Leave empty if nothing qualifies.\n' : ""}- MERGE existing critical items - preserve prior memories, deduplicate similar items
+${promoteGlobal ? '- promote: Facts useful across ALL sessions of this assistant — team-wide decisions, dates/deadlines, infrastructure or process changes, explicit "everyone should know" requests (max 5 items). Be conservative: personal preferences, private details, and session-specific chatter do NOT belong here. Leave the section empty if nothing qualifies.\n' : ""}${options.isDm ? '- promote-user: Durable facts about the user themself — role, expertise, long-term preferences, ongoing projects (max 5 items). These persist even if the session history is cleared. Leave empty if nothing qualifies.\n' : ""}- MERGE existing critical items - preserve prior memories, deduplicate similar items
 - If conversation was truncated, still capture ALL high-signal facts in critical
 - Keep each bullet concise (1 line)
 - Output ONLY the markdown sections, no preamble`;
@@ -175,6 +175,11 @@ export async function callSummarizerWithAgent(prompt: string): Promise<string> {
   }
 }
 
+export interface SummarizeOptions {
+  isDm?: boolean;
+  promoteGlobal?: boolean;
+}
+
 export interface SummarizeResult {
   summary: string[];
   critical: string[];
@@ -193,7 +198,7 @@ export interface SummarizeResult {
 export async function summarizeSession(
   messages: Message[],
   existingScratchpad: Scratchpad | null,
-  options: { isDm?: boolean } = {}
+  options: SummarizeOptions = {}
 ): Promise<SummarizeResult> {
   logVerbose(`Summarizing session with ${messages.length} messages`);
 
@@ -217,7 +222,9 @@ export async function summarizeSession(
   const response = await callSummarizerWithAgent(prompt);
 
   // Parse the response
-  const { summary, critical, promote, promoteUser } = parseSummarizerResponse(response);
+  const parsed = parseSummarizerResponse(response);
+  const { summary, critical, promoteUser } = parsed;
+  const promote = options.promoteGlobal === false ? [] : parsed.promote;
 
   logVerbose(`Summarization complete: ${summary.length} summary items, ${critical.length} critical items, ${promote.length} promoted facts, ${promoteUser.length} user facts`);
 

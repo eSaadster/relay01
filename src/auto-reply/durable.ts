@@ -86,6 +86,7 @@ const REPLAY_SAFE = new Set([
   "canvas_sections_lookup",
   "agent_status",
   "memory_query",
+  "memory_write",
   "do_list_apps",
   "do_app_logs",
   "do_app_spec",
