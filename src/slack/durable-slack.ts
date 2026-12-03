@@ -53,6 +53,7 @@ import type {
   SlackFile,
 } from "./slack.js";
 import { splitSlackText } from "./split-message.js";
+import type { CardMetadata } from "./live-card.js";
 import type { Attachment } from "./store.js";
 
 export const RESTARTED_REPLY_NOTE =
@@ -485,9 +486,13 @@ export class DurableSlack implements DurableIntake {
       this.streamed.add(requestId);
       await ctx.uploadFile(filePath, title);
     };
-    const render = async (blocks: unknown[], text: string) => {
+    const render = async (
+      blocks: unknown[],
+      text: string,
+      metadata?: CardMetadata,
+    ) => {
       this.streamed.add(requestId);
-      await ctx.respondBlocks(blocks, text);
+      await ctx.respondBlocks(blocks, text, metadata);
     };
     const watch = (
       attempt: "primary" | "repair",

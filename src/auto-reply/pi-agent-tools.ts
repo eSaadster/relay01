@@ -11,7 +11,17 @@ import { Type, type Static } from "@sinclair/typebox";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { TextContent, ImageContent } from "@earendil-works/pi-ai";
 
-import { dslToBlocks, type UiSpec } from "../slack/blocks.js";
+import { dslToBlocks } from "../slack/blocks.js";
+import {
+  bindingReport,
+  bindTemplate,
+  type CardMetadata,
+  type CardTemplate,
+  cardScope,
+  encodeCard,
+  type LiveSource,
+  toolData,
+} from "../slack/live-card.js";
 import { createMemoryTools } from "./memory-tools.js";
 
 // Base path for all Slack sessions
@@ -868,14 +878,15 @@ export function setUploadFunction(sessionName: string, fn: ((filePath: string, t
 
 // Block Kit renderers set per-request by the Slack handler, keyed by session
 // name (mirrors uploadFunctions).
-const blockRenderers = new Map<string, (blocks: unknown[], text: string) => Promise<void>>();
+type BlockRenderer = (blocks: unknown[], text: string, metadata?: CardMetadata) => Promise<void>;
+const blockRenderers = new Map<string, BlockRenderer>();
 
 /**
  * Set the Block Kit renderer for the render_ui tool for a given session.
  * Must be called before each agent request with the context's respondBlocks function,
  * and cleared (passing null) on cleanup so a stale closure can't leak across sessions.
  */
-export function setBlockRenderer(sessionName: string, fn: ((blocks: unknown[], text: string) => Promise<void>) | null): void {
+export function setBlockRenderer(sessionName: string, fn: BlockRenderer | null): void {
   if (fn) blockRenderers.set(sessionName, fn);
   else blockRenderers.delete(sessionName);
 }
@@ -930,30 +941,61 @@ function createAttachTool(ctx: SessionContext): AgentTool<typeof attachSchema, u
 // Render UI Tool (Block Kit generative UI)
 // ============================================================================
 
+const cardSchema = Type.Object({
+  title: Type.String({ description: "Card title (linked when url is set)" }),
+  url: Type.Optional(Type.String({ description: "Link target; also renders an Open button" })),
+  status: Type.Optional(Type.String({ description: "Status shown in the card's context line, e.g. `🟢 In Progress`" })),
+  badges: Type.Optional(Type.Array(Type.String(), { description: "Extra context-line badges, e.g. assignee, priority" })),
+  body: Type.Optional(Type.String({ description: "Markdown body under the title" })),
+  fields: Type.Optional(Type.Array(Type.Object({ label: Type.String(), value: Type.String() }))),
+});
+
 const renderUiSchema = Type.Object({
   title: Type.Optional(Type.String({ description: "Card title, rendered as a header" })),
   context: Type.Optional(Type.Array(Type.String(), { description: "Small gray metadata line under the title (status, dates, owners; max 10 items)" })),
   paragraphs: Type.Optional(Type.Array(Type.String(), { description: "Markdown paragraphs" })),
   cards: Type.Optional(
-    Type.Array(
-      Type.Object({
-        title: Type.String({ description: "Card title (linked when url is set)" }),
-        url: Type.Optional(Type.String({ description: "Link target; also renders an Open button" })),
-        status: Type.Optional(Type.String({ description: "Status shown in the card's context line, e.g. `🟢 In Progress`" })),
-        badges: Type.Optional(Type.Array(Type.String(), { description: "Extra context-line badges, e.g. assignee, priority" })),
-        body: Type.Optional(Type.String({ description: "Markdown body under the title" })),
-        fields: Type.Optional(Type.Array(Type.Object({ label: Type.String(), value: Type.String() }))),
-      }),
-      { description: "Rich item cards (issues, pages, incidents) rendered with title, status line, body, and an Open link" }
-    )
+    Type.Array(cardSchema, {
+      description: "Rich item cards (issues, pages, incidents) rendered with title, status line, body, and an Open link",
+    })
   ),
   table: Type.Optional(
     Type.Object(
       {
         headers: Type.Array(Type.String()),
-        rows: Type.Array(Type.Array(Type.Union([Type.String(), Type.Number()]))),
+        rows: Type.Optional(Type.Array(Type.Array(Type.Union([Type.String(), Type.Number()])))),
+        rowsFrom: Type.Optional(
+          Type.Object(
+            {
+              path: Type.String({ description: "Path to an array in the source scope, e.g. `data.items`" }),
+              columns: Type.Array(Type.String(), { description: "Per-item paths, one per header, e.g. `number`, `user.login`" }),
+            },
+            { description: "Live cards only: build rows from an array in the source tool's result" }
+          )
+        ),
       },
-      { description: "A monospaced table with headers and rows" }
+      { description: "A native table with headers and rows (or rowsFrom on live cards)" }
+    )
+  ),
+  cardsFrom: Type.Optional(
+    Type.Object(
+      {
+        path: Type.String({ description: "Path to an array in the source scope, e.g. `data`" }),
+        card: cardSchema,
+      },
+      { description: "Live cards only: one card per array item; use {{item.<path>}} placeholders in the card" }
+    )
+  ),
+  source: Type.Optional(
+    Type.Object(
+      {
+        tool: Type.String({ description: "Name of one of your tools that returns the card's data (prefer JSON output)" }),
+        args: Type.Record(Type.String(), Type.Unknown(), { description: "Arguments for that tool" }),
+      },
+      {
+        description:
+          "Makes this a LIVE card: the tool is run now and again on every replay-button click (no model involved). String fields may use {{data.<path>}}, {{args.<name>}} and {{now}} placeholders filled from its result (parsed as JSON when possible). Call the tool once yourself first so you know the real shape and valid argument values. Only use read-only tools.",
+      }
     )
   ),
   fields: Type.Optional(
@@ -975,8 +1017,17 @@ const renderUiSchema = Type.Object({
         actionId: Type.String(),
         url: Type.Optional(Type.String({ description: "If set, the button opens this URL instead of firing an action" })),
         style: Type.Optional(Type.Union([Type.Literal("primary"), Type.Literal("danger")])),
+        replay: Type.Optional(
+          Type.Record(Type.String(), Type.Unknown(), {
+            description:
+              "Live cards only: on click, re-run the source tool with these args deep-merged over the current ones (nested objects merge, so pass only what changes) and update the card in place, without a model turn. Use {} for a Refresh button.",
+          })
+        ),
       }),
-      { description: "Buttons rendered in an actions block (max 25 shown)" }
+      {
+        description:
+          "Buttons rendered in an actions block (max 25 shown). A click on a button without url or replay is sent back to you as a new message in the thread.",
+      }
     )
   ),
 });
@@ -986,7 +1037,7 @@ function createRenderUiTool(ctx: SessionContext): AgentTool<typeof renderUiSchem
     name: "render_ui",
     label: "Render UI",
     description:
-      "Render structured UI (item cards with status/links, table, key/value fields, unicode bar chart, context line, and/or buttons) inline in Slack via Block Kit. Use `cards` for lists of issues, pages, or incidents. Call this as your FINAL action for a turn because it replaces the current message. Do not also print the same data as plain text.",
+      "Render structured UI (item cards with status/links, table, key/value fields, unicode bar chart, context line, and/or buttons) inline in Slack via Block Kit. Use `cards` for lists of issues, pages, or incidents. Set `source` to make a live card that users can refresh, filter or page with replay buttons without another model turn. Call this as your FINAL action for a turn because it replaces the current message. Do not also print the same data as plain text.",
     parameters: renderUiSchema,
     execute: async (_toolCallId, params: Static<typeof renderUiSchema>): Promise<AgentToolResult<undefined>> => {
       const blockRenderer = blockRenderers.get(ctx.sessionName);
@@ -997,10 +1048,29 @@ function createRenderUiTool(ctx: SessionContext): AgentTool<typeof renderUiSchem
         };
       }
       try {
-        const ui = params as UiSpec;
-        await blockRenderer(dslToBlocks(ui), ui.title ?? "Update");
+        const template = params as CardTemplate & { source?: LiveSource };
+        const { source, ...rest } = template;
+        if (!source) {
+          const ui = bindTemplate(rest, {});
+          await blockRenderer(dslToBlocks(ui), ui.title ?? "Update");
+          return { content: [{ type: "text", text: "Rendered UI to Slack." }], details: undefined };
+        }
+        const result = await runSessionTool(ctx.sessionName, source.tool, source.args);
+        const scope = cardScope(toolData(result), source.args);
+        const ui = bindTemplate(rest, scope);
+        const metadata = encodeCard({ session: ctx.sessionName, source, template: rest });
+        await blockRenderer(dslToBlocks(ui), ui.title ?? "Update", metadata);
+        const report = bindingReport(rest, scope);
         return {
-          content: [{ type: "text", text: "Rendered UI to Slack." }],
+          content: [
+            {
+              type: "text",
+              text:
+                (metadata
+                  ? "Rendered live card to Slack."
+                  : "Rendered the card, but it is too large to stay live: replay buttons will not work. Use a smaller template.") + report,
+            },
+          ],
           details: undefined,
         };
       } catch (err: any) {
@@ -2103,6 +2173,40 @@ function withApprovalGate(tool: AgentTool<any>, sessionName: string): AgentTool<
  * Each session gets its own tool instances with sessionCwd captured in closures.
  * This prevents race conditions when multiple sessions run concurrently.
  */
+const NOT_REPLAYABLE = new Set([
+  "render_ui",
+  "render_chart",
+  "render_diagram",
+  "attach",
+  "send_message",
+  "write_file",
+  "generate_image",
+  "edit_image",
+  "agent_run",
+  "agent_answer",
+  "agent_steer",
+  "agent_stop",
+  "canvas_create",
+  "canvas_edit",
+  "memory_write",
+]);
+
+export async function runSessionTool(
+  sessionName: string,
+  toolName: string,
+  args: Record<string, unknown>,
+): Promise<AgentToolResult<unknown>> {
+  if (NOT_REPLAYABLE.has(toolName.toLowerCase())) throw new Error(`${toolName} cannot be a card source`);
+  const tool = createTools(sessionName).find(
+    (t) => t.name === toolName || OAUTH_BLOCKED_TOOL_NAMES[toolName] === t.name,
+  );
+  if (!tool) throw new Error(`Unknown tool: ${toolName}`);
+  const result = await tool.execute(`card-${Date.now()}`, args as never);
+  const text = result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+  if (/^Error\b/i.test(text.trim())) throw new Error(text.trim().slice(0, 300));
+  return result;
+}
+
 export function createTools(
   sessionName: string,
   options?: {

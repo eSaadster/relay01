@@ -18,7 +18,7 @@ export interface UiSpec {
   fields?: { label: string; value: string }[];
   bars?: { label: string; value: number }[];
   cards?: UiCard[];
-  buttons?: { text: string; actionId: string; url?: string; style?: "primary" | "danger" }[];
+  buttons?: { text: string; actionId: string; url?: string; style?: "primary" | "danger"; value?: string }[];
 }
 
 // Slack Block Kit constraints (exceeding any of these makes the whole
@@ -80,6 +80,7 @@ function cardToBlocks(card: UiCard, idx: number): any[] {
       type: "button",
       text: { type: "plain_text", text: "Open" },
       url,
+      value: "link",
       action_id: `card_open_${idx}`,
     };
   }
@@ -144,7 +145,7 @@ export function dslToBlocks(ui: UiSpec): unknown[] {
         type: "button",
         text: { type: "plain_text", text: x.text.slice(0, MAX_BUTTON_TEXT) },
         action_id: actionId,
-        ...(x.url && x.url.length <= MAX_URL ? { url: x.url } : {}),
+        ...(x.url && x.url.length <= MAX_URL ? { url: x.url, value: "link" } : x.value ? { value: x.value } : {}),
         style: x.style,
       };
     });

@@ -10,7 +10,8 @@ import { type Step, renderStepChecklist } from "./checklist.js";
 import { initializeSkills } from "../auto-reply/skills/index.js";
 import { getClickScheduler } from "../auto-reply/clicks/index.js";
 import { getEventsWatcher } from "../auto-reply/events/index.js";
-import { setUploadFunction, setBlockRenderer } from "../auto-reply/pi-agent-tools.js";
+import { runSessionTool, setUploadFunction, setBlockRenderer } from "../auto-reply/pi-agent-tools.js";
+import { handleCardAction } from "./card-actions.js";
 import { splitMediaFromOutput } from "../media/parse.js";
 import { startDashboardBridge } from "../api/dashboard-bridge.js";
 import { isAgentCommand, parseAgentCommand, handleAgentCommand } from "../auto-reply/agents/handler.js";
@@ -428,7 +429,14 @@ const bot = new MomBot(
 		workingDir,
 		onFeedback,
 		onBlockAction: async (e: BlockActionEvent) => {
-			await getApprovalManager().handleAction(e.actionId, e.userName);
+			await handleCardAction(e, {
+				approve: (id, user) => getApprovalManager().handleAction(id, user),
+				cardMetadata: (ev) => bot.cardMetadata(ev),
+				runTool: (session, tool, args) => runSessionTool(session, tool, args),
+				updateCard: (...args) => bot.updateCard(...args),
+				notifyUser: (channel, user, text) => bot.notifyUser(channel, user, text),
+				dispatchClickTurn: (ev) => bot.dispatchClickTurn(ev),
+			});
 		},
 		onSlashCommand: handleSlashCommand,
 		durable,

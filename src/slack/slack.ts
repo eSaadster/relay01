@@ -4,6 +4,7 @@ import { readFileSync } from "fs";
 import { basename } from "path";
 import * as log from "./log.js";
 import { splitSlackText } from "./split-message.js";
+import { type CardMetadata, clickPrompt } from "./live-card.js";
 import { type Attachment, ChannelStore } from "./store.js";
 
 export interface SlackMessage {
@@ -29,7 +30,7 @@ export interface SlackContext {
 	/** Replace the entire message text (not append) */
 	replaceMessage(text: string): Promise<void>;
 	/** Post/update the main message as Block Kit. `text` is the notification fallback. */
-	respondBlocks(blocks: unknown[], text: string): Promise<void>;
+	respondBlocks(blocks: unknown[], text: string, metadata?: CardMetadata): Promise<void>;
 	/** True once respondBlocks has rendered a Block Kit card (the final UI). */
 	hasRenderedBlocks(): boolean;
 	/** Post a message in the thread under the main message (for verbose details) */
@@ -89,6 +90,12 @@ export type BlockActionEvent = {
 	userName: string; // display name, e.g. @handle
 	channel?: string;
 	messageTs?: string;
+	threadTs?: string;
+	actionTs?: string;
+	value?: string;
+	label?: string;
+	messageText?: string;
+	metadata?: unknown;
 };
 export type OnBlockAction = (e: BlockActionEvent) => Promise<void>;
 
@@ -530,9 +537,9 @@ export class MomBot {
 			const payload = body as {
 				type?: string;
 				user?: { id?: string; username?: string; name?: string };
-				actions?: Array<{ action_id?: string }>;
+				actions?: Array<{ action_id?: string; value?: string; action_ts?: string; text?: { text?: string } }>;
 				channel?: { id?: string };
-				message?: { ts?: string };
+				message?: { ts?: string; thread_ts?: string; text?: string; metadata?: unknown };
 			};
 			if (payload.type !== "block_actions" || !this.onBlockAction) return;
 			const userId = payload.user?.id ?? "";
@@ -546,6 +553,12 @@ export class MomBot {
 						userName: userName.startsWith("@") ? userName : `@${userName}`,
 						channel: payload.channel?.id,
 						messageTs: payload.message?.ts,
+						threadTs: payload.message?.thread_ts,
+						actionTs: action.action_ts,
+						value: action.value,
+						label: action.text?.text,
+						messageText: payload.message?.text,
+						metadata: payload.message?.metadata,
 					});
 				} catch (error) {
 					log.logWarning("Block action handler failed", String(error));
@@ -630,6 +643,44 @@ export class MomBot {
 		});
 	}
 
+	/** Feed a button click back to the agent as a new turn in the card's thread. */
+	async dispatchClickTurn(e: BlockActionEvent): Promise<void> {
+		if (!e.channel || !e.messageTs) return;
+		const source = e.channel.startsWith("D") ? "dm" : "channel";
+		const event: SlackEventInput = {
+			text: clickPrompt({ userName: e.userName, label: e.label, actionId: e.actionId, cardText: e.messageText }),
+			channel: e.channel,
+			user: e.userId,
+			ts: e.actionTs ?? `${Date.now() / 1000}`,
+			thread_ts: e.threadTs ?? e.messageTs,
+		};
+		const ticket = this.durable ? await this.durable.intake(event, source) : undefined;
+		if (ticket && !ticket.run) return;
+		await this.logMessage(event);
+		if (source === "channel") this.subscribeThread(e.channel, event.thread_ts ?? e.messageTs);
+		const ctx = await this.createContext(event, source, ticket?.folder);
+		if (ticket?.run) await ticket.run(ctx);
+		else if (source === "dm") await this.handler.onDirectMessage(ctx);
+		else await this.handler.onChannelMention(ctx);
+	}
+
+	/** The live-card metadata of a message, from the click payload or fetched from history. */
+	async cardMetadata(e: BlockActionEvent): Promise<unknown> {
+		if (e.metadata || !e.channel || !e.messageTs) return e.metadata;
+		const res = e.threadTs && e.threadTs !== e.messageTs
+			? await this.webClient.conversations.replies({ channel: e.channel, ts: e.threadTs, oldest: e.messageTs, latest: e.messageTs, inclusive: true, include_all_metadata: true } as any)
+			: await this.webClient.conversations.history({ channel: e.channel, oldest: e.messageTs, latest: e.messageTs, inclusive: true, limit: 1, include_all_metadata: true });
+		return (res.messages ?? []).find((m) => m.ts === e.messageTs)?.metadata;
+	}
+
+	async updateCard(channel: string, ts: string, blocks: unknown[], text: string, metadata?: CardMetadata): Promise<void> {
+		await this.webClient.chat.update({ channel, ts, text, blocks: blocks as any, ...(metadata ? { metadata } : {}) });
+	}
+
+	async notifyUser(channel: string, user: string, text: string): Promise<void> {
+		await this.webClient.chat.postEphemeral({ channel, user, text });
+	}
+
 	private async createContext(event: {
 		text: string;
 		channel: string;
@@ -686,15 +737,16 @@ export class MomBot {
 		// merge). We re-send the stored blocks on later updates so the card survives.
 		let hasRenderedBlocks = false;
 		let lastBlocks: unknown[] | null = null;
+		let lastMetadata: CardMetadata | undefined;
 		let overflowPostedCount = 0;
 		// Build chat.update args, preserving the rendered Block Kit card if present.
 		const buildUpdate = (displayText: string) =>
 			hasRenderedBlocks && lastBlocks
-				? { channel: event.channel, ts: messageTs!, text: displayText, blocks: lastBlocks as any }
+				? { channel: event.channel, ts: messageTs!, text: displayText, blocks: lastBlocks as any, ...(lastMetadata ? { metadata: lastMetadata } : {}) }
 				: { channel: event.channel, ts: messageTs!, text: displayText };
 
 		// Post/update the first chunk on the main message; overflow goes in thread replies.
-		const deliverText = async (text: string, opts?: { blocks?: unknown[] | null }): Promise<void> => {
+		const deliverText = async (text: string, opts?: { blocks?: unknown[] | null; metadata?: CardMetadata }): Promise<void> => {
 			const chunks = splitSlackText(text);
 
 			if (messageTs) {
@@ -704,6 +756,7 @@ export class MomBot {
 						ts: messageTs,
 						text: chunks[0],
 						blocks: opts.blocks as any,
+						...(opts.metadata ? { metadata: opts.metadata } : {}),
 					});
 				} else {
 					await this.webClient.chat.update(buildUpdate(chunks[0]));
@@ -714,6 +767,7 @@ export class MomBot {
 					text: chunks[0],
 					...(replyThreadTs ? { thread_ts: replyThreadTs } : {}),
 					...(opts?.blocks ? { blocks: opts.blocks as any } : {}),
+					...(opts?.metadata ? { metadata: opts.metadata } : {}),
 				});
 				messageTs = result.ts as string;
 				// Follow replies to the bot's own top-level responses in channels
@@ -827,15 +881,16 @@ export class MomBot {
 				});
 				await updatePromise;
 			},
-			respondBlocks: async (blocks: unknown[], fallback: string) => {
+			respondBlocks: async (blocks: unknown[], fallback: string, metadata?: CardMetadata) => {
 				updatePromise = updatePromise.then(async () => {
 					isThinking = false;
 					hasRenderedBlocks = true;
 					lastBlocks = blocks;
+					lastMetadata = metadata;
 					// Keep accumulatedText in sync with the fallback so a later text
 					// update doesn't prepend stale step-checklist text.
 					accumulatedText = fallback;
-					await deliverText(fallback, { blocks });
+					await deliverText(fallback, { blocks, metadata });
 					await this.store.logBotResponse(event.channel, fallback, messageTs!);
 				});
 				await updatePromise;
