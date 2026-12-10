@@ -5,7 +5,8 @@ import { basename } from "path";
 import { AgentApi } from "./agent-api.js";
 import { createAgentContext } from "./agent-context.js";
 import type { AgentSessions } from "./agent-sessions.js";
-import { AGENT_EVENT_TYPES, type AgentEvent, parseAgentEvent } from "./agent-events.js";
+import { AGENT_EVENT_TYPES, type AgentEvent, entitiesOf, parseAgentEvent } from "./agent-events.js";
+import { type ConversationInfo, formatContextPrompt, normalizeEntities, ViewContexts, CONTEXT_MESSAGES } from "./view-context.js";
 import { FEEDBACK_ACTION, FEEDBACK_MODAL, feedbackBlock, feedbackModal, readFeedbackSubmission } from "./agent-home.js";
 import { type AgentMode, usesAgentSurface } from "./agent-mode.js";
 import * as log from "./log.js";
@@ -171,6 +172,7 @@ export class MomBot {
 	private agentMode: AgentMode;
 	private agentSessions?: AgentSessions;
 	private durable?: DurableIntake;
+	readonly views = new ViewContexts();
 
 	constructor(handler: MomHandler, config: MomBotConfig) {
 		this.handler = handler;
@@ -417,6 +419,8 @@ export class MomBot {
 			this.socketClient.on(type, async ({ event, ack }) => {
 				await ack();
 				const parsed = parseAgentEvent(event);
+				if (parsed?.kind === "context_changed" || (parsed?.kind === "home_opened" && parsed.entities.length))
+					this.views.set(parsed.user, normalizeEntities(parsed.entities));
 				if (!parsed || !this.onAgentEvent) return;
 				try {
 					await this.onAgentEvent(parsed);
@@ -473,10 +477,13 @@ export class MomBot {
 				subtype?: string;
 				bot_id?: string;
 				files?: Array<{ name: string; url_private_download?: string; url_private?: string }>;
+				app_context?: unknown;
 			};
 
 			// Ignore bot messages
 			if (slackEvent.bot_id) return;
+			if (slackEvent.user && slackEvent.app_context && typeof slackEvent.app_context === "object")
+				this.views.set(slackEvent.user, normalizeEntities(entitiesOf({ app_context: slackEvent.app_context })));
 			// Ignore message edits, etc. (but allow file_share)
 			if (slackEvent.subtype !== undefined && slackEvent.subtype !== "file_share") return;
 			// Ignore if no user
@@ -728,6 +735,41 @@ export class MomBot {
 		return channel.startsWith("D")
 			? "@" + (await this.getUserInfo(user)).userName
 			: "#" + (await this.resolveChannelName(channel));
+	}
+
+	async viewContextPrompt(user: string, exclude?: string): Promise<string> {
+		const entities = this.views.get(user).filter((e) => e.kind === "other" || e.channel !== exclude);
+		if (!entities.length) return "";
+		const infos = new Map<string, Promise<ConversationInfo | undefined>>();
+		const info = (channel: string) => {
+			if (!infos.has(channel)) infos.set(channel, this.conversationInfo(channel));
+			return infos.get(channel)!;
+		};
+		const { text, injected } = await formatContextPrompt(entities, {
+			info,
+			messages: async (entity) => {
+				const res = entity.kind === "message"
+					? await this.webClient.conversations.replies({ channel: entity.channel, ts: entity.ts, limit: CONTEXT_MESSAGES })
+					: await this.webClient.conversations.history({ channel: entity.channel, limit: CONTEXT_MESSAGES });
+				const list = (res.messages ?? []).filter((m) => m.text && !(m as { subtype?: string }).subtype);
+				const ordered = entity.kind === "message" ? list : list.reverse();
+				return ordered.map((m) => ({ user: m.user ?? m.bot_id ?? "unknown", text: m.text ?? "" }));
+			},
+		});
+		console.log(`[agent] context for ${user}: ${injected.join(", ") || "none"}`);
+		return text;
+	}
+
+	private async conversationInfo(channel: string): Promise<ConversationInfo | undefined> {
+		try {
+			const res = await this.webClient.conversations.info({ channel });
+			const c = res.channel;
+			if (!c) return undefined;
+			const kind = c.is_im ? "im" : c.is_mpim ? "mpim" : c.is_private ? "private" : c.is_channel || c.is_group ? "public" : "unknown";
+			return { kind: c.is_group && !c.is_mpim ? "private" : kind, name: c.name, botMember: !!c.is_member };
+		} catch {
+			return undefined;
+		}
 	}
 
 	async postText(channel: string, text: string): Promise<void> {

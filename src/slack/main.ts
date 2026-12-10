@@ -10,7 +10,7 @@ import { type Step, renderStepChecklist } from "./checklist.js";
 import { initializeSkills } from "../auto-reply/skills/index.js";
 import { getClickScheduler } from "../auto-reply/clicks/index.js";
 import { getEventsWatcher } from "../auto-reply/events/index.js";
-import { runSessionTool, setUploadFunction, setBlockRenderer } from "../auto-reply/pi-agent-tools.js";
+import { runSessionTool, setUploadFunction, setBlockRenderer, setViewContextProvider } from "../auto-reply/pi-agent-tools.js";
 import { handleCardAction } from "./card-actions.js";
 import { splitMediaFromOutput } from "../media/parse.js";
 import { startDashboardBridge } from "../api/dashboard-bridge.js";
@@ -92,11 +92,12 @@ const agentSessions: AgentSessions | undefined =
 			});
 let agentReady = false;
 const agentHome = usesAgentSurface(agentMode, "dm") ? new AgentHome(join(defaultStateDir(), "agent-home.json")) : undefined;
+if (agentHome) setViewContextProvider((user) => bot.viewContextPrompt(user));
 console.log(`[agent] Mode: ${agentMode}`);
 
 async function onAgentEvent(e: AgentEvent): Promise<void> {
 	const where = "threadTs" in e ? `${e.channel}:${e.threadTs}` : (e.channel ?? "-");
-	const extra = e.kind === "title_changed" ? ` "${e.title}"` : "entities" in e ? ` entities=${e.entities.length}` : "";
+	const extra = e.kind === "title_changed" ? ` "${e.title}"` : "entities" in e ? ` entities=${JSON.stringify(e.entities).slice(0, 500)}` : "";
 	console.log(`[agent] ${e.kind} ${where} user=${"user" in e ? (e.user ?? "-") : "-"}${extra}`);
 	if (e.kind === "session_stopped") await onSessionStopped(e.channel, e.user, e.threadTs);
 	else if (e.kind === "title_changed") agentSessions?.userRenamed(e.channel, e.threadTs, e.title);
@@ -583,6 +584,7 @@ const bot = new MomBot(
 					renderKey: key,
 				}),
 			folderOf: (event, source) => bot.sessionFolder(event, source),
+			...(agentHome ? { viewContext: (user: string, channel: string) => bot.viewContextPrompt(user, channel) } : {}),
 			resolveFolder: (folder) => bot.resolveFolder(folder),
 			planAttachments: (folder, files, ts) => bot.store.planAttachments(folder, files, ts),
 			approvalPending: (folder) => getApprovalManager().hasPendingForSession(folder),

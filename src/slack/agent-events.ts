@@ -45,7 +45,7 @@ type Raw = Record<string, unknown>;
 const str = (v: unknown): string | undefined =>
   typeof v === "string" && v ? v : undefined;
 
-function entitiesOf(e: Raw): ContextEntity[] {
+export function entitiesOf(e: Raw): ContextEntity[] {
   const ctx = (e.app_context ?? e.context) as Raw | undefined;
   const list = e.entities ?? ctx?.entities;
   if (!Array.isArray(list)) return [];

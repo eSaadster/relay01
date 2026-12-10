@@ -246,6 +246,13 @@ Exit: Stop works from the UI during a tool call; `pm2 restart` mid-turn leaves t
    - log what was injected in debug.
 4. **Tool.** Add a `slack_context` tool that the agent can call to re-read the current view on demand, instead of always injecting it.
 
+**Status (2026-12-10): built, waiting for the first live event.**
+- Payload (from Slack's docs): `event.context.entities` on `app_context_changed` and `app_home_opened`, `event.app_context` on `message.im`. Each entity is `{type, value, team_id}`; the documented types are `slack#/types/channel_id` (`value` = channel ID) and `slack#/types/message_context` (`value` = `{channel_id, message_ts}`). `app_context_changed` only fires while relay is open beside what the user is viewing (the agent panel), which explains why Phase 0 never saw it. Slack has no API to fetch the context on demand.
+- `src/slack/view-context.ts`: `normalizeEntities`, an in-memory `ViewContexts` per user (30-minute TTL), `contentAllowed` and `formatContextPrompt`. MomBot updates the view from `app_context_changed`, from `app_home_opened` when it carries entities, and from `app_context` on DM messages.
+- For each agent-DM turn, durable intake appends a `## Current Slack context` section to the submitted text. It reads the last 10 messages of a channel, or the thread of a message, only when relay is a member and the conversation is a public or private channel. DMs and group DMs are named only as "a direct message conversation", and other entity types (canvases, lists) are pointers only. Context goes only into the viewing user's own DM session, never into a channel session. Each turn logs what was injected (`[agent] context for U…: C1:10, C2:pointer`).
+- `slack_context` tool (DM sessions only) re-reads the current view on demand.
+- The legacy (non-durable) path doesn't get context.
+
 ## Phase 7: Proactive and background work
 
 1. **Clicks/events/alerts/`notifyFn`** (`clicks/alerts.ts:97`, `events/watcher.ts:414`, `main.ts:472-514`, `durable-slack.ts:393`). Route them all through one `postProactive(folder, text|blocks)` helper. In agent mode it posts a top-level message, which becomes a session thread (D3), sets the title from the click/event name, and gives agent follow-ups a durable session keyed to that thread.

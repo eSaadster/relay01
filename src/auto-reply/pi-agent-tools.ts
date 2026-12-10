@@ -853,6 +853,31 @@ export const getCurrentTimeTool: AgentTool<typeof getCurrentTimeSchema, undefine
   },
 };
 
+let viewContextProvider: ((userId: string) => Promise<string>) | undefined;
+
+export function setViewContextProvider(fn: ((userId: string) => Promise<string>) | undefined): void {
+  viewContextProvider = fn;
+}
+
+const slackContextSchema = Type.Object({});
+
+function createSlackContextTool(userId: string): AgentTool<typeof slackContextSchema, undefined> {
+  return {
+    name: "slack_context",
+    label: "Slack Context",
+    description:
+      "Read what the user is looking at in Slack right now (channel, thread or message), with recent messages where relay may read them.",
+    parameters: slackContextSchema,
+    execute: async (): Promise<AgentToolResult<undefined>> => {
+      const text = viewContextProvider ? (await viewContextProvider(userId)).trim() : "";
+      return {
+        content: [{ type: "text", text: text || "No current Slack context: the user has relay open on its own, or Slack has not shared what they are viewing." }],
+        details: undefined,
+      };
+    },
+  };
+}
+
 // ============================================================================
 // Attach File Tool (upload files to Slack)
 // ============================================================================
@@ -2255,6 +2280,9 @@ export function createTools(
   ];
   if (options?.notify) {
     tools.push(createSendMessageTool(ctx, options.notify));
+  }
+  if (options?.userId && viewContextProvider) {
+    tools.push(createSlackContextTool(options.userId));
   }
   if (options?.canvas) {
     tools.push(createCanvasCreateTool(options.canvas, options.channelId));

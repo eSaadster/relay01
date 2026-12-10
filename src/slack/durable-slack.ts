@@ -140,6 +140,7 @@ export interface DurableSlackDeps {
   getApiKey: (provider: string) => Promise<string | undefined>;
   setup(key: string, entry: SessionEntry): Promise<DurableSetup>;
   folderOf(event: SlackEventInput, source: "channel" | "dm"): Promise<string>;
+  viewContext?(user: string, channel: string): Promise<string>;
   resolveFolder(folder: string): Promise<SlackTarget | undefined>;
   planAttachments(
     folder: string,
@@ -344,8 +345,17 @@ export class DurableSlack implements DurableIntake {
         user: event.user,
         source,
       });
+      const view =
+        isDm && deps.viewContext
+          ? await deps
+              .viewContext(event.user, event.channel)
+              .catch((err) => {
+                console.error(`[durable ${key}] view context failed: ${err}`);
+                return "";
+              })
+          : "";
       const submission = await runtime.submit({
-        text: text + formatAttachmentsPrompt(attachments),
+        text: text + formatAttachmentsPrompt(attachments) + view,
         entry: { kind: MESSAGE_KIND, data: data as unknown as SlackEntryData },
         requestId,
       });
