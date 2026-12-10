@@ -246,13 +246,20 @@ async function handleMessage(ctx: SlackContext, source: "channel" | "dm"): Promi
 			// Slack user ID — stable key for user-scoped memory (DMs only)
 			userId: source === "dm" ? ctx.message.user : undefined,
 			onToolActivity: async (e: ToolActivity) => {
+				let index = steps.length;
 				if (e.phase === "start") {
 					steps.push({ label: e.label, state: "run" });
 				} else {
 					const s = [...steps].reverse().find((x) => x.label === e.label && x.state === "run");
 					if (s) s.state = e.isError ? "err" : "ok";
+					index = s ? steps.indexOf(s) : index;
 				}
-				await ctx.replaceMessage(renderStepChecklist(steps));
+				if (!ctx.step) return ctx.replaceMessage(renderStepChecklist(steps));
+				await ctx.step({
+					id: `step-${index}`,
+					title: e.label,
+					status: e.phase === "start" ? "in_progress" : e.isError ? "error" : "complete",
+				});
 			},
 		});
 

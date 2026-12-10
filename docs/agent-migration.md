@@ -138,6 +138,18 @@ Exit: on staging, two DM threads keep separate agent context; channel mentions a
 
 ## Phase 3: Streaming renderer
 
+**Status (2026-12-10): built, being tested on staging.** `src/slack/agent-context.ts` wraps the classic context:
+- The agent behaviour starts only once a run begins (`setTyping`/`setWorking`). Local commands (`stop`, `reload clicks`, …) still use the classic reply.
+- Status: `processing` at run start, refreshed every 50 min, and `active` when the stream stops.
+- Text: `onText` snapshots are diffed into deltas and flushed every 400 ms or 600 chars. A new assistant message after a tool starts on a new paragraph.
+- At `respond`, only the part not already streamed is appended; MEDIA lines are ignored, and a mismatch is appended as a new paragraph.
+- Steps: tool start/end become `task_update` chunks; `plan` mode is used when the stream opens with a task. Leftover in-progress tasks are marked `error` at stop.
+- Rollover: the stream is stopped and a new one started at 11k chars or 9 minutes, carrying over in-progress tasks.
+- Cards: `render_ui` stops the stream with the blocks attached (falling back to a new threaded message); the final text then goes into a new stream.
+- Queued turns show only the `processing` status, with no queued placeholder message.
+- Fallback: a capability error from any agent call switches the rest of the turn to the classic renderer.
+- Verified live: a task chunk can follow a text-first chunk stream.
+
 Add a second `SlackContext` implementation, `createAgentContext`, in a new `src/slack/agent-context.ts`. `createContext` chooses between them by mode and surface. The interface stays the same, so `durable-slack.ts` and `main.ts` mostly don't change.
 
 | `SlackContext` method | Agent implementation |

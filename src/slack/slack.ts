@@ -3,6 +3,7 @@ import { type ConversationsHistoryResponse, WebClient } from "@slack/web-api";
 import { readFileSync } from "fs";
 import { basename } from "path";
 import { AgentApi } from "./agent-api.js";
+import { createAgentContext } from "./agent-context.js";
 import { AGENT_EVENT_TYPES, type AgentEvent, parseAgentEvent } from "./agent-events.js";
 import { type AgentMode, usesAgentSurface } from "./agent-mode.js";
 import * as log from "./log.js";
@@ -46,6 +47,14 @@ export interface SlackContext {
 	/** Set working state (adds/removes working indicator emoji) */
 	setWorking(working: boolean): Promise<void>;
 	placeholderTs(): string | undefined;
+	streamText?(snapshot: string): void;
+	step?(update: StepUpdate): Promise<void>;
+}
+
+export interface StepUpdate {
+	id: string;
+	title: string;
+	status: "in_progress" | "complete" | "error";
 }
 
 export type SlackFile = { name: string; url_private_download?: string; url_private?: string };
@@ -831,7 +840,7 @@ export class MomBot {
 			}
 		};
 
-		return {
+		const legacy: SlackContext = {
 			message: {
 				text,
 				rawText,
@@ -953,6 +962,28 @@ export class MomBot {
 				await updatePromise;
 			},
 		};
+		if (!agentSurface || !replyThreadTs || !this.teamId) return legacy;
+		const threadTs = replyThreadTs;
+		return createAgentContext(legacy, {
+			api: this.agentApi(),
+			channel: event.channel,
+			threadTs,
+			userId: event.user,
+			post: async ({ text, blocks, metadata }) => {
+				const res = await this.webClient.chat.postMessage({
+					channel: event.channel,
+					thread_ts: threadTs,
+					text,
+					...(blocks ? { blocks: blocks as any } : {}),
+					...(metadata ? { metadata } : {}),
+				});
+				return res.ts as string | undefined;
+			},
+			logBotResponse: async (text, ts) => {
+				if (ts) await this.store.logBotResponse(event.channel, text, ts);
+			},
+			warn: (message) => log.logWarning(message),
+		});
 	}
 
 	/**

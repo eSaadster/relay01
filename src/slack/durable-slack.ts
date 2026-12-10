@@ -615,12 +615,27 @@ export class DurableSlack implements DurableIntake {
               : undefined,
           ts: Date.now(),
         });
-        void ctx.replaceMessage(renderStepChecklist(steps)).catch(() => {});
+        if (ctx.step)
+          void ctx
+            .step({
+              id: `${attempt}:${activity.toolCallId}`,
+              title: label,
+              status:
+                activity.phase === "start"
+                  ? "in_progress"
+                  : activity.isError
+                    ? "error"
+                    : "complete",
+            })
+            .catch(() => {});
+        else
+          void ctx.replaceMessage(renderStepChecklist(steps)).catch(() => {});
       },
+      onText: (text) => ctx.streamText?.(text),
     });
     let retried = false;
     try {
-      if (job.ahead > 0)
+      if (job.ahead > 0 && !ctx.step)
         await ctx.replaceMessage(
           `_Queued behind ${job.ahead} message${job.ahead === 1 ? "" : "s"}_`,
         );
