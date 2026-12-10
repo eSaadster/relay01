@@ -1,0 +1,284 @@
+# Migrating relay01 from a Slack bot to a Slack agent
+
+Status: plan · Drafted 2026-12-10 · Branch: `dev-rlm`
+
+## Why
+
+Slack now treats agents as their own kind of app. An agent is a bot with the **Agents** feature turned on (`agent_view` in the manifest, `assistant:write` scope). In return it gets:
+
+- a top-bar entry point and a split-view pane;
+- a Messages tab where each conversation is a thread (an *agent session*), with suggested prompts;
+- a Tasks tab;
+- session status, titles and a **Stop** button;
+- native streaming (`chat.startStream` / `appendStream` / `stopStream`) with plan and task steps;
+- awareness of what the user is looking at (`app_context_changed`).
+
+Slack is moving its AI apps onto this model: `assistant_view` is removed in Feb 2027, and `assistant.threads.setStatus`/`setTitle` are being deprecated in favour of `agents.sessions.*`. relay01 doesn't use the old assistant APIs, so no deadline forces the move. We're doing it because this is where Slack's UX is going and it replaces code we maintain ourselves.
+
+## Today vs. target
+
+| Concern | Today (bot) | Target (agent) | Code |
+|---|---|---|---|
+| Transport | Socket Mode + `xoxb` | Unchanged | `slack.ts` |
+| DM reply shape | Top-level message in the DM | Reply in a thread, one thread = one agent session | `slack.ts:693` (`replyThreadTs` is undefined for DMs) |
+| Channel reply shape | Top-level for a top-level mention, in-thread otherwise | Always in the mention's thread (streaming needs `thread_ts`) | `slack.ts:693` |
+| Progress | `_Thinking_` placeholder + ` ...` suffix, edited with `chat.update` | `agents.sessions.setStatus(processing/active)` | `slack.ts:847-911` |
+| Steps | `renderStepChecklist` text swapped in via `replaceMessage` | `task_update` chunks / `plan` display mode | `checklist.ts`, `durable-slack.ts:509-534` |
+| Answer text | Final text only, split by `splitSlackText` and overflowed into the thread | Token streaming via `chat.appendStream` | `durable-slack.ts:571`, `durable.ts:782-790` (`text_delta` already surfaced as `onText`) |
+| Cancel | Typing `stop` | Stop button → `agent_session_stopped` (keep `stop` too) | `main.ts:93-118`, `DurableSlack.stop` |
+| Titles | None | `agents.sessions.rename`; react to `agent_session_title_changed` | new |
+| Feedback | 👍/👎 reactions | `context_actions` → `feedback_buttons` (keep reactions) | `slack.ts:570-617`, `feedback.ts` |
+| Rich UI | `render_ui` Block Kit cards, live cards, approval buttons | Same blocks, attached at `stopStream` or posted as a separate message in the thread | `blocks.ts`, `live-card.ts`, `approvals.ts` |
+| Context | Channel log only | `app_context_changed` entities fed into the prompt | new |
+| Entry/onboarding | None | `app_home_opened` (tab=messages) → suggested prompts | new |
+| Scheduled work | Clicks/events post top-level messages | Each proactive run opens its own session thread; Tasks tab (spike) | `clicks/alerts.ts:97`, `events/watcher.ts:414`, `main.ts:472-514` |
+| DM durable key | `D…:U…` (one conversation per user) | Decision D1 below | `durable.ts:123` |
+
+## Decisions to make before coding
+
+- **D1. What is a DM session?** Slack shows every DM thread as a separate session. Today relay keeps one durable conversation per user.
+  - (a) Keep one durable conversation per user. Slack threads are just where replies go. Memory is fully continuous, but Stop and status apply per thread while the agent's context spans all of them, and titles mean little.
+  - (b) One durable conversation per thread (`D…:U…:thread_ts`). This matches Slack's model: a new thread gets fresh context, and continuity comes from the scratchpad plus the shared-memory harvest (Phase 3 of durable). It costs more sessions on disk, and the harvester has to run on session close/idle.
+  - **Decided (2026-12-10): (b).** One conversation per DM thread; the user's memory (scratchpad + harvested shared memory) stays shared across threads. Add an idle-close policy so old threads get compacted and harvested.
+- **D2. Channel @mentions always reply in a thread.** Streaming requires `thread_ts`. **Decided (2026-12-10): yes.** It's also Slack's own pattern for agents in channels.
+- **D3. Proactive messages (clicks, events, alerts, `notifyFn`).** **Decided (2026-12-10):** each one starts a new top-level message that becomes its own session. Follow-ups happen in its thread.
+- **D4. Approval wait state.** While the agent waits on a write-approval button, should the session show `processing` (refreshed under the 1-hour timeout) or `suspended`? **Decided (2026-12-10): `suspended`**, falling back to `processing` (refreshed under the 1-hour timeout) if the Phase 0 spike shows `suspended` renders badly or hides Stop.
+- **D5. Kill switch granularity.** **Decided (2026-12-10):** `SLACK_AGENT_MODE=off|dm|all`, read at boot. `off` keeps today's renderer byte for byte.
+
+## Phase 0: Prerequisites and spikes (no production changes)
+
+1. **Plan check.** Confirm the workspace plan allows agents. If not, join the Slack Developer Program and use a sandbox.
+2. **Staging app.** Create a second Slack app (`relay01-staging`) with `agent_view` turned on, its own `xapp`/`xoxb` tokens, and a second pm2 process (`relay01-staging`) with its own session dir. **The `agent_view` switch can't be undone, so the production app is switched only in Phase 9.**
+3. **SDK check.** `@slack/web-api` 7.14.1 already has `chat.startStream/appendStream/stopStream`, `client.chatStream()` (a `ChatStreamer` with buffering) and `assistant.threads.setSuggestedPrompts`. Confirm whether `agents.sessions.setStatus/rename` exist in the newest 7.x. If not, call them with `webClient.apiCall("agents.sessions.setStatus", …)` and wrap them in a typed helper.
+4. **Spikes.** Write a throwaway script for each, run it against staging, and write down the answer here:
+   - does `chat.startStream` work over a Socket Mode app (expected yes, since it's plain Web API);
+   - `recipient_user_id`/`recipient_team_id` rules for channel threads;
+   - the `appendStream` rate-limit tier and the best `buffer_size`;
+   - the maximum `markdown_text` per append and per finished message (do we still need `splitSlackText`?);
+   - whether `stopStream` accepts `blocks` with buttons, and whether `chat.update` works on a stopped stream's `ts` (needed for live cards and restart recovery);
+   - how a `task_update` with `status:error` renders, and what `task_display_mode` values exist;
+   - how the `suspended` status renders (for D4);
+   - the shape of `app_context_changed` entities for channels, threads, canvases and lists;
+   - whether `assistant.threads.setSuggestedPrompts` in the Messages tab needs a `thread_ts`/`channel_id`;
+   - whether there's a public API for the Tasks tab (feeds Phase 8).
+5. **Record decisions D1–D5** in this doc.
+
+Exit: staging app answers a DM through the legacy renderer, the spike answers are written down, and D1–D5 are decided.
+
+## Phase 1: Foundations
+
+1. **Manifest as code.** Add `slack/manifest.prod.yaml` and `slack/manifest.staging.yaml` (no tokens), checked in:
+   - `features.agent_view`, App Home with the Messages tab on, bot user;
+   - scopes: everything in the README list plus `assistant:write`, `commands`, and `chat:write.customize` if we keep custom names;
+   - bot events: `app_mention`, `message.channels`, `message.groups`, `message.im`, `reaction_added`, `app_home_opened`, `app_context_changed`, `agent_session_stopped`, `agent_session_title_changed`;
+   - `interactivity` on, `socket_mode_enabled: true`, the slash command(s).
+2. **Config.** Add `SLACK_AGENT_MODE` (D5) to `src/config/` and `.env.example`. Log the mode at boot.
+3. **Team id.** Store `team_id` from `auth.test` in `MomBot.prepare()`. Streaming into channels needs it.
+4. **`src/slack/agent-api.ts`.** A thin typed wrapper; pure logic only, no state:
+   - `setStatus(channel, threadTs, "processing" | "active" | "suspended" | "closed")`
+   - `rename(channel, threadTs, title)`
+   - `startStream/append/stop` around `client.chatStream()`, with a `buffer_size` setting
+   - `setSuggestedPrompts(...)`
+   - Error mapping: `not_allowed`, `missing_scope`, `feature_not_enabled` and `invalid_arguments` become a `Capability` result, so callers fall back to legacy rendering instead of crashing.
+5. **Event plumbing in `MomBot.setupEventHandlers`.** Register handlers for `app_home_opened`, `app_context_changed`, `agent_session_stopped` and `agent_session_title_changed`. Each one acks and forwards to optional callbacks on `MomBotConfig` (`onHomeOpened`, `onContextChanged`, `onSessionStopped`, `onTitleChanged`), the same way `onFeedback`/`onBlockAction` work today.
+6. **Event-shape normalisers.** Add `src/slack/agent-events.ts` with pure parse functions for each payload, plus a unit test each, using fixtures captured in Phase 0.
+
+Exit: `pnpm build`/`test` are clean; staging logs the new events; production behaviour is unchanged (mode `off`).
+
+## Phase 2: Threaded conversations (sessions)
+
+1. **DM replies go into threads.** In `createContext`, use `replyThreadTs = event.thread_ts ?? event.ts` for DMs in agent mode. Apply the same rule to `DurableSlack.intake` (`durable-slack.ts:282`) and to `files.uploadV2` (pass `thread_ts`).
+2. **Channel mentions** reply in the mention's thread (D2). Thread subscription (`subscribeThread`) keeps working unchanged.
+3. **Session keying (D1b).**
+   - `sessionKey` takes an optional `threadTs` for DMs → `D…:U…:<threadTs>`.
+   - The folder stays `@user`, so scratchpad, attachments, clicks and events stay per user. Only the durable *conversation* is per thread.
+   - Migration: an existing `D…:U…` conversation becomes the "legacy" one. It stays readable and is harvested once, so nothing is lost.
+   - `DurableSlack.stop` and `owners` move to the session key, so one thread's run can be stopped without touching another.
+   - Concurrency: today `activeRuns` and `owners` are keyed per folder, which means one run per user. Decide whether two DM threads may run at once. The recommendation is to allow it, but `setUploadFunction`/`setBlockRenderer` are registered per folder (`main.ts:222-224`, `durable-slack.ts:507-508`) and must be re-keyed per session, or the second run steals the first one's renderer.
+4. **Idle close and harvest.** After N hours idle, set the session to `closed`, compact it and run the harvester, so per-thread conversations don't pile up.
+5. **Legacy (non-durable) path** in `main.ts` (`sessionName = @user`): apply the same per-thread keying or route it through durable only. Agent mode is a good moment to require durable for DMs.
+6. **Store/log.** `store.logBotResponse` and the channel log keep working; add `threadTs` to log entries so the context loader can scope history to the thread.
+
+Exit: on staging, two DM threads keep separate agent context; channel mentions answer in-thread; mode `off` is unchanged.
+
+## Phase 3: Streaming renderer
+
+Add a second `SlackContext` implementation, `createAgentContext`, in a new `src/slack/agent-context.ts`. `createContext` chooses between them by mode and surface. The interface stays the same, so `durable-slack.ts` and `main.ts` mostly don't change.
+
+| `SlackContext` method | Agent implementation |
+|---|---|
+| `setTyping(true)` | `setStatus(processing)`; no placeholder message |
+| `setWorking(bool)` | `processing` / `active` (no `...` suffix) |
+| `replaceMessage(checklist)` | Swapped for a structured `onStep` (below); plain-text replace becomes "stop the current stream, start a new one" |
+| `respond(text)` | If a stream is open: `append(markdown_text)` then `stop()`; otherwise `chat.postMessage` in the thread |
+| `respondBlocks(blocks, text, meta)` | `stop({ blocks, metadata })` if a stream is open, otherwise post in the thread. Remember the `ts` for live-card updates |
+| `respondInThread` | Post in the session thread (it's already a thread) |
+| `uploadFile` | `files.uploadV2` with `thread_ts` |
+| `placeholderTs()` | The stream's `ts` (for restart recovery) |
+| `hasRenderedBlocks()` | Unchanged semantics |
+
+Work items:
+
+1. **Text deltas.** Durable already emits `text_delta` (`durable.ts:782-790`, `Caller.onText`). Wire `onText` from `DurableSlack.reply` into `ctx.streamText(delta)`, a new optional method that's a no-op in legacy mode. Keep the final `respond(cleaned)` path for anything not streamed: media splitting, `[SILENT]`, self-correct repair.
+2. **Steps.** Replace `renderStepChecklist` + `replaceMessage` in `onToolActivity` (`durable-slack.ts:509-534`) with `ctx.step({ id: toolCallId, title: label, status })`. It maps to `task_update` chunks in agent mode and to the existing checklist text in legacy mode, so `checklist.ts` becomes the legacy adapter. Use `task_display_mode: "plan"` for runs with more than one tool. Put step `output`/`sources` in only when short and safe (no secrets; use `obfuscateUsernames`).
+3. **Queued state.** `_Queued behind N messages_` (`durable-slack.ts:537-541`) becomes a status (`processing`) plus a one-line `markdown_text` chunk, replaced when the turn starts.
+4. **Self-correct retry.** A repair attempt (`repair`) starts a new task group ("Retrying…") instead of wiping the message.
+5. **10-minute stream cap.** A stream manager tracks `startedAt`. At about 9 minutes it calls `stop({ session_status: "processing" })` and starts a new stream in the same thread, carrying over open tasks. Every turn that reaches `processing` refreshes status at least every 50 minutes (1-hour timeout). Approval waits (D4) stop the stream and set `suspended` or keep refreshing `processing`.
+6. **Overflow.** Use the Phase 0 limits. If a finished stream would pass the max, stop and open a new stream (preferred), otherwise fall back to `splitSlackText`.
+7. **Errors.** Catch-path `respond("_Error…_")` → `stop` with an error line, mark open tasks `error`, status `active`. If any streaming call fails with a capability error, switch this turn to the legacy renderer and log once.
+8. **`[SILENT]` event turns.** Don't open a stream until the first non-silent delta, so silent event turns leave no empty message behind.
+9. **Logging and SSE.** `emitAgentEvent` and `log.logResponse` are unchanged. Add `streamTs` to the dashboard SSE so the console can link to the message.
+
+Exit: on staging, a multi-tool DM turn streams text, shows plan tasks and finishes with a live card; a run over 10 minutes survives a stream rollover; mode `off` is unchanged.
+
+## Phase 4: Session lifecycle
+
+1. **Stop button.** `agent_session_stopped`, then:
+   - resolve the session from `channel`+`thread_ts`;
+   - call `DurableSlack.stop` (or `manager.resetSession` on the legacy path);
+   - stop any open stream (`streaming_message_ts`) with a "Stopped" line;
+   - set status `active` ourselves, since Slack doesn't.
+
+   Keep the `stop` text command as an alias. Make both idempotent.
+2. **Titles.**
+   - On a session's first turn, set a quick title (the first ~60 characters of the prompt, cleaned up).
+   - After the first reply, set a better title from a cheap model call, reusing `pi-agent-summarizer.ts`.
+   - Save `title` in `SessionMap` entries.
+   - `agent_session_title_changed` → save the user's title, and from then on never overwrite a title the user set.
+3. **Restart recovery.**
+   - At boot, for every durable session with an unsettled submission: set the status to `processing` again, and deliver with `chat.update` on the stopped stream `ts` (from `PLACEHOLDER_KIND`) or a new thread message.
+   - Slack auto-finishes streams left open by a crash after 10 minutes and marks open tasks `error`. `StreamedReplies` + `RESTARTED_REPLY_NOTE` already cover the "partially streamed, then restarted" case; check the copy still reads well.
+   - After delivery, set every recovered session to `active`, so nothing sits on a spinner until the 1-hour timeout.
+4. **Status sweeper.** Every 30 minutes, any session we believe is `processing` but has no live run gets set to `active`, to clean up after bugs.
+
+Exit: Stop works from the UI during a tool call; `pm2 restart` mid-turn leaves the thread finished and the status `active`.
+
+## Phase 5: Messages tab, suggested prompts, feedback
+
+1. **`app_home_opened` (tab=`messages`).** Send suggested prompts (at most 4). Build them per user from:
+   - the user's recent sessions;
+   - active clicks/events in their folder;
+   - static defaults in `SYSTEM.md` front-matter or `~/relay01/slack/{session}/prompts.json`.
+
+   Throttle to once per user per N minutes. `app_home_opened` fires often.
+2. **First-time welcome.** A short intro the first time a user opens the tab, at most once per user (saved in the store).
+3. **Feedback buttons.** Add a `context_actions` block with `feedback_buttons` to every finished agent reply, attached at `stopStream`. Route the `block_actions` to the existing `onFeedback` → `applyFeedbackToScratchpad`, and open a modal on 👎 to collect details. That needs `views.open` and a `view_submission` handler on the `interactive` socket event. Keep reaction feedback working.
+4. **`card-actions.ts` / `dispatchClickTurn`.** Clicks on cards inside a session thread become new turns in *that* session (pass the session thread). Check that `thread_ts` resolution still holds when the card is the stream message itself.
+
+## Phase 6: Context awareness
+
+1. **`app_context_changed`.** Keep an in-memory `Map<userId, { entities, at }>` with a short TTL. Also read `app_context` off `message.im` / `app_home_opened` payloads once subscribed.
+2. **Prompt injection.** For each turn, add a `Current Slack context` section:
+   - for each entity: type, id, name, permalink;
+   - for a channel or thread the bot is a member of: the last N messages from the channel log/`conversations.replies`;
+   - for canvases and lists: pointers only.
+
+   It's a pure `formatContextPrompt(entities, lookups)` function with a unit test.
+3. **Privacy rules (must have):**
+   - only fetch content for conversations the bot is already a member of;
+   - never pull private-channel content into a session other users can read, which matters for channel sessions;
+   - never pull the context user's DMs with other people;
+   - log what was injected in debug.
+4. **Tool.** Add a `slack_context` tool that the agent can call to re-read the current view on demand, instead of always injecting it.
+
+## Phase 7: Proactive and background work
+
+1. **Clicks/events/alerts/`notifyFn`** (`clicks/alerts.ts:97`, `events/watcher.ts:414`, `main.ts:472-514`, `durable-slack.ts:393`). Route them all through one `postProactive(folder, text|blocks)` helper. In agent mode it posts a top-level message, which becomes a session thread (D3), sets the title from the click/event name, and gives agent follow-ups a durable session keyed to that thread.
+2. **Event-injected turns** (`EVENT_KIND`) stream into the thread they belong to, or a new one per D3, with status handled like any other turn.
+3. **Approvals** (`approvals.ts:134-220`). Post the approval card *inside* the session thread, set the status per D4, and resume streaming after approve/deny.
+4. **Sub-agents** (`agents/*`, `agent run …`). A long child run gets its own session thread with a `plan` of child steps. Child completion arrives as an event turn in that thread.
+5. **Slash commands.** No change (ephemeral replies). Optionally add `/relay new` to start a fresh session thread.
+
+## Phase 8: Tasks tab (spike → build)
+
+1. Using the Phase 0 findings, decide whether clicks (scheduled polling) and cron events can be shown or created in Slack's Tasks tab.
+2. If there's an API: map `clicks.json` / event schedules to Tasks in both directions, and keep `clicks.json` as the source of truth.
+3. If there's no API: show schedules in App Home or in suggested prompts ("Show my scheduled checks"), and come back to this later.
+
+## Phase 9: Cutover and cleanup
+
+1. **Staging soak.** Run at least a week on staging with the team using it for real work. Watch the error rate of streaming calls, status sweeper hits and capability fallbacks.
+2. **Production switch:**
+   - back up `~/relay01/slack/.env` and the session dir (see the re-clone warning in memory);
+   - turn on `agent_view` on the production app (irreversible);
+   - add the scope and events from the manifest and reinstall;
+   - set `SLACK_AGENT_MODE=dm`, `pm2 restart relay01`, check for a clean boot;
+   - after a few days, set `all`.
+3. **Rollback.** Setting `SLACK_AGENT_MODE=off` brings the legacy renderer back. `chat.postMessage`/`update` work unchanged in an agent app; only the agent UX goes away.
+4. **Cleanup, once `all` has been stable for 2+ weeks:**
+   - remove the `_Thinking_` placeholder, the ` ...` working indicator and `isThinking`/`isWorking` state;
+   - turn `checklist.ts` into a legacy-only adapter, or delete it if legacy mode goes;
+   - collapse `createContext` to the agent path plus a minimal fallback for capability errors;
+   - drop the per-user DM `activeRuns` gating.
+5. **Docs:**
+   - README (features, setup → manifest);
+   - `AGENTS.md` (new files, mode flag, staging pm2 process);
+   - `docs/agent-mode.md` (operator guide);
+   - mark this doc as done.
+6. **Console.** Show the session list (title, status, thread link) per folder, and a Stop action that calls the same stop path as the button.
+
+## Cross-cutting
+
+**Testing.** Keep tests to the essentials:
+- one pure unit test each for event normalisers, `formatContextPrompt`, the stream-rollover timing, step→`task_update` mapping, session-key derivation and title cleanup;
+- a fake `WebClient` recording calls, for one `createAgentContext` happy-path test and one capability-fallback test;
+- a manual checklist on staging per phase: DM, channel mention, thread follow-up, Stop, restart mid-turn, run over 10 minutes, approval, live card click, proactive click alert, 👍/👎.
+
+**Observability.** Add `[agent]` log lines for status transitions, stream start/stop/rollover, capability fallbacks and stop events. Add counters to `/status` on the dashboard bridge.
+
+**Rate limits.** Buffer appends (`buffer_size` from the spike). Don't call `setStatus` on every tool step, only on transitions. Back off on 429 and use `Retry-After`.
+
+**Security.**
+- Context injection follows the privacy rules in Phase 6.
+- Step `output` shown to users goes through the same redaction as thread details (`obfuscateUsernames`).
+- No new tokens.
+- Manifests in the repo hold no secrets.
+
+## File impact summary
+
+| File | Change |
+|---|---|
+| `src/slack/slack.ts` | team id, new event handlers, mode-aware `createContext`, threaded DM replies |
+| `src/slack/agent-api.ts` (new) | Typed wrappers: status, rename, stream, prompts, capability errors |
+| `src/slack/agent-context.ts` (new) | Streaming `SlackContext` implementation and stream manager (rollover, refresh) |
+| `src/slack/agent-events.ts` (new) | Payload normalisers |
+| `src/slack/durable-slack.ts` | `onText`, `step`, per-session owners/stop, threaded DM `threadTs`, restart delivery onto stream ts |
+| `src/auto-reply/durable.ts` | `sessionKey` with thread, `SessionMap` title, idle close + harvest |
+| `src/slack/checklist.ts` | Becomes the legacy step adapter |
+| `src/slack/main.ts` | Wires new callbacks, per-session renderer registration, proactive helper, stop alias |
+| `src/auto-reply/pi-agent-tools.ts` | Per-session (not per-folder) upload and block renderer registry |
+| `src/auto-reply/approvals.ts` | Post in the session thread, status handling |
+| `src/auto-reply/clicks/alerts.ts`, `events/watcher.ts` | Go through `postProactive` |
+| `src/slack/card-actions.ts`, `live-card.ts` | Session-thread-aware click turns, update on stream ts |
+| `src/auto-reply/feedback.ts` | Accept button feedback and modal details |
+| `src/config/*`, `.env.example` | `SLACK_AGENT_MODE` |
+| `src/api/dashboard-bridge.ts`, `src/console/*` | Session list, status, stop |
+| `slack/manifest.*.yaml` (new), README, AGENTS.md, `docs/agent-mode.md` | Config as code and docs |
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| `agent_view` can't be undone | Staging app first; the mode flag keeps a legacy renderer |
+| Paid plan needed | Check in Phase 0 |
+| Agent APIs are young; payloads may change | Normalisers + capability fallback; pin the SDK minor version |
+| Per-thread DM sessions fragment memory (D1b) | Scratchpad stays per user; harvest on idle close |
+| Spinner stuck on a crash or bug | Boot-time recovery + 30-minute sweeper |
+| Streams cut off at 10 minutes | Rollover manager |
+| Context injection leaks private data | Membership checks + no cross-user injection |
+| Two concurrent DM threads clash on per-folder registries | Re-key the registries per session in Phase 2 |
+
+## Suggested order and size
+
+| Phase | Depends on | Size |
+|---|---|---|
+| 0 Spikes | none | S |
+| 1 Foundations | 0 | S |
+| 2 Threads/sessions | 1 | M–L (durable keying is the hard part) |
+| 3 Streaming | 2 | L |
+| 4 Lifecycle | 3 | M |
+| 5 Messages tab/feedback | 1 (can run in parallel with 3–4) | S–M |
+| 6 Context | 2 | M |
+| 7 Proactive | 3, 4 | M |
+| 8 Tasks tab | 0 spike | S–M |
+| 9 Cutover | all | S + soak |
