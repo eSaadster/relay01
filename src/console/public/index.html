@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>relay01</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600&family=Newsreader:opsz,wght@6..72,300&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/console.css">
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="brand"><span class="at">@</span> RELAY01</div>
+    <div class="workspace" id="workspace">relay01</div>
+    <nav>
+      <a href="#/overview" data-page="overview"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="5" height="5"/><rect x="9" y="2" width="5" height="5"/><rect x="2" y="9" width="5" height="5"/><rect x="9" y="9" width="5" height="5"/></svg>Overview</a>
+      <a href="#/connections" data-page="connections"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 8h4M5 5.5 3 8l2 2.5M11 5.5 13 8l-2 2.5"/></svg>Connections</a>
+      <a href="#/skills" data-page="skills"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6 8 3l5 3v5l-5 3-5-3zM8 6v7"/></svg>Skills</a>
+      <a href="#/automations" data-page="automations"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.2-3.2M13 2.5V5h-2.5"/></svg>Automations</a>
+      <div class="group">Admin</div>
+      <a href="#/people" data-page="people"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="5.5" r="2.2"/><path d="M3.5 13.2c.7-2.2 2.4-3.2 4.5-3.2s3.8 1 4.5 3.2"/></svg>People</a>
+      <a href="#/usage" data-page="usage"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13V8M8 13V3M13 13V6"/></svg>Usage</a>
+      <a href="#/settings" data-page="settings"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2"/><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1"/></svg>Settings</a>
+    </nav>
+    <div class="foot">
+      <a id="slack-link" href="https://slack.com" target="_blank" rel="noreferrer">Open in Slack</a>
+      <div class="account" id="account">@saad</div>
+    </div>
+  </aside>
+  <div class="frame">
+    <button class="nav-toggle" type="button" data-action="nav">Open navigation</button>
+    <main id="main"></main>
+  </div>
+  <div id="drawer" hidden></div>
+  <script src="/console.js"></script>
+</body>
+</html>

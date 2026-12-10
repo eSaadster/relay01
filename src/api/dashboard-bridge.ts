@@ -6,6 +6,7 @@
 import express from "express";
 import { getClickScheduler } from "../auto-reply/clicks/index.js";
 import { getEventsWatcher } from "../auto-reply/events/index.js";
+import { mountConsole } from "../console/server.js";
 import { onAgentEvent } from "./agent-events.js";
 
 const startTime = Date.now();
@@ -121,8 +122,14 @@ export function startDashboardBridge(port: number = 3456) {
 		req.on("close", off);
 	});
 
+	try {
+		mountConsole(app);
+	} catch (err) {
+		console.error("[console] failed to mount", err);
+	}
+
 	// Bind to localhost only
 	app.listen(port, "127.0.0.1", () => {
-		console.log(`[dashboard-bridge] Control API listening on http://127.0.0.1:${port}`);
+		console.log(`[dashboard-bridge] Control API and console listening on http://127.0.0.1:${port}`);
 	});
 }

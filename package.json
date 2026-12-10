@@ -11,6 +11,7 @@
     "dev": "tsx src/index.ts",
     "build": "tsc -p tsconfig.json",
     "start": "tsx src/index.ts",
+    "console": "tsx src/console/main.ts",
     "slack": "tsx src/index.ts",
     "lint": "biome check src",
     "lint:fix": "biome check --write --unsafe src && biome format --write src",
