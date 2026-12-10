@@ -86,12 +86,12 @@ Exit: staging app answers a DM through the legacy renderer, the spike answers ar
 | `app_home_opened` | `{user, channel: D…, tab: "messages"}`; no `app_context` yet | none |
 | `app_context_changed`, `agent_session_title_changed` | **Not received**; the events are likely not subscribed on the staging app | Re-test in Phase 1 after subscribing |
 | Tasks tab | On by default for agent apps (`features.app_home.agent_tasks_enabled`); docs list no API and no trigger payload; not captured yet | Re-test in Phase 8 by creating a task and logging what arrives |
-| Channel streaming | Not tested (the only staging channel is a real team channel) | Test in Phase 1 in a private test channel |
+| Channel streaming | Works in a channel thread (tested 2026-12-10 in 🔒#vibe-marketing, the staging test channel) with status + plan tasks; **without recipient ids it fails** (`missing_recipient_team_id`); **with no `thread_ts` it fails** (`invalid_thread_ts`) | Always pass recipient ids; channel replies must be threaded (confirms D2) |
 | DM user messages | Arrive top-level (no `thread_ts`) or in a thread | Top-level DM message = new session (thread on its `ts`) |
 
 ## Phase 1: Foundations
 
-**Status (2026-12-10): done**, except the channel streaming test (waiting on a private test channel) and confirming that `app_context_changed`/`agent_session_title_changed` arrive. Code: `src/slack/agent-mode.ts`, `agent-api.ts`, `agent-events.ts`; manifests in `manifests/`. Mode is read from env in `main.ts` (not `src/config/`, which holds `relay01.json`). With the mode set, the new events are only logged (`[agent] …`) until Phase 2+.
+**Status (2026-12-10): done.** Channel streaming passed. The `agent_session_title_changed` check was skipped on purpose (re-check in Phase 4 with titles); `app_context_changed` is re-checked in Phase 6. Code: `src/slack/agent-mode.ts`, `agent-api.ts`, `agent-events.ts`; manifests in `manifests/`. Mode is read from env in `main.ts` (not `src/config/`, which holds `relay01.json`). With the mode set, the new events are only logged (`[agent] …`) until Phase 2+.
 
 1. **Manifest as code.** Add `manifests/prod.yaml` and `manifests/staging.yaml` (no tokens), checked in:
    - `features.agent_view`, App Home with the Messages tab on, bot user;
