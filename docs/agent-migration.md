@@ -65,9 +65,33 @@ Slack is moving its AI apps onto this model: `assistant_view` is removed in Feb 
 
 Exit: staging app answers a DM through the legacy renderer, the spike answers are written down, and D1–D5 are decided.
 
+### Phase 0 findings (2026-12-10, staging app `relay01-staging`, scripts in `.tmp/spikes/`)
+
+| Question | Finding | Consequence |
+|---|---|---|
+| Paid plan | Yes | none |
+| Streaming over Socket Mode, in a DM | Works; `recipient_user_id`/`team_id` not needed in a DM | Pass them anyway (needed in channels) |
+| Stream mode | Fixed at `startStream`: a stream started with `markdown_text` rejects chunks and vice versa (`streaming_mode_mismatch`). A chunks stream accepts `markdown_text` *chunks* and `task_update` mixed in any order | **Always start streams in chunks mode**; send text as `{type:"markdown_text"}` chunks |
+| Chunk types (SDK `@slack/types` 2.20) | `markdown_text`, `plan_update` (title), `task_update` (`id`, `title`, `status`: pending/in_progress/complete/error, `details`, `output`, `sources`) | Map tool start→`in_progress`, end→`complete`/`error` |
+| `task_display_mode` | `"plan"` works; omitted also works (default timeline) | `plan` for multi-step turns |
+| Max size of one streamed message | About **11.8k chars** (between 11,828 and 12,000); one append of 4k is fine | Start a new streamed message at around 11k chars; `splitSlackText` not needed for streams |
+| Append rate | 80 sequential appends in 19s with no 429s | `chatStream` `buffer_size` around 256 is plenty |
+| `stopStream` with `blocks` (section, button, `context_actions`/`feedback_buttons`) | Accepted | Cards and feedback attach at stop |
+| `chat.update` on a stopped stream | Works | Live cards and restart recovery can edit the streamed message |
+| `agents.sessions.setStatus` / `rename` | Work through `webClient.apiCall`; **not in SDK 7.14.1** | Typed wrapper in `agent-api.ts` |
+| `suspended` rendering | Looks fine (user-checked) | D4 confirmed |
+| Stop button | Shown while `processing`; each click sends `agent_session_stopped` `{channel, thread_ts, user, streaming_message_ts[]}`; **double clicks send duplicate events**; the UI says "Stopping" until the app sets `active` | Stop handler must be idempotent and must set `active` |
+| Legacy `assistant.threads.setStatus` | Still accepted | none |
+| Suggested prompts | `assistant.threads.setSuggestedPrompts` accepted with and without `thread_ts`; visible in the Messages tab | Send on `app_home_opened` without a thread |
+| `app_home_opened` | `{user, channel: D…, tab: "messages"}`; no `app_context` yet | none |
+| `app_context_changed`, `agent_session_title_changed` | **Not received**; the events are likely not subscribed on the staging app | Re-test in Phase 1 after subscribing |
+| Tasks tab | On by default for agent apps (`features.app_home.agent_tasks_enabled`); docs list no API and no trigger payload; not captured yet | Re-test in Phase 8 by creating a task and logging what arrives |
+| Channel streaming | Not tested (the only staging channel is a real team channel) | Test in Phase 1 in a private test channel |
+| DM user messages | Arrive top-level (no `thread_ts`) or in a thread | Top-level DM message = new session (thread on its `ts`) |
+
 ## Phase 1: Foundations
 
-1. **Manifest as code.** Add `slack/manifest.prod.yaml` and `slack/manifest.staging.yaml` (no tokens), checked in:
+1. **Manifest as code.** Add `manifests/prod.yaml` and `manifests/staging.yaml` (no tokens), checked in:
    - `features.agent_view`, App Home with the Messages tab on, bot user;
    - scopes: everything in the README list plus `assistant:write`, `commands`, and `chat:write.customize` if we keep custom names;
    - bot events: `app_mention`, `message.channels`, `message.groups`, `message.im`, `reaction_added`, `app_home_opened`, `app_context_changed`, `agent_session_stopped`, `agent_session_title_changed`;
@@ -253,7 +277,7 @@ Exit: Stop works from the UI during a tool call; `pm2 restart` mid-turn leaves t
 | `src/auto-reply/feedback.ts` | Accept button feedback and modal details |
 | `src/config/*`, `.env.example` | `SLACK_AGENT_MODE` |
 | `src/api/dashboard-bridge.ts`, `src/console/*` | Session list, status, stop |
-| `slack/manifest.*.yaml` (new), README, AGENTS.md, `docs/agent-mode.md` | Config as code and docs |
+| `manifests/*.yaml` (new), README, AGENTS.md, `docs/agent-mode.md` | Config as code and docs |
 
 ## Risks
 
