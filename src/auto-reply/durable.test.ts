@@ -22,8 +22,8 @@ import { Type } from "@sinclair/typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type ChatRuntime,
-  DurableHost,
   DurableFlags,
+  DurableHost,
   DurableRouting,
   RefusedSession,
   readDurableFlags,
@@ -321,6 +321,9 @@ describe("DurableHost", () => {
     expect(new DurableFlags(new Set(), new Set(), false).wants("#x")).toBe(
       false,
     );
+    expect(
+      new DurableFlags(new Set(), new Set(), false, true).wants("@bob"),
+    ).toBe(true);
   });
 
   it("resumes a run after the harness is closed and reopened mid-run", async () => {

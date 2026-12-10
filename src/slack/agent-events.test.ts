@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { classifyError } from "./agent-api.js";
 import { parseAgentEvent } from "./agent-events.js";
 import { parseAgentMode, usesAgentSurface } from "./agent-mode.js";
+import { replyThreadFor } from "./slack.js";
 
 describe("parseAgentEvent", () => {
   it("parses a captured agent_session_stopped payload", () => {
@@ -74,6 +75,18 @@ describe("agent mode", () => {
     expect(usesAgentSurface("dm", "channel")).toBe(false);
     expect(usesAgentSurface("all", "channel")).toBe(true);
     expect(usesAgentSurface("off", "dm")).toBe(false);
+  });
+
+  it("threads every agent reply and keeps classic DMs top-level", () => {
+    expect(replyThreadFor("dm", { ts: "1.0" }, true)).toBe("1.0");
+    expect(replyThreadFor("dm", { ts: "2.0", thread_ts: "1.0" }, true)).toBe(
+      "1.0",
+    );
+    expect(replyThreadFor("channel", { ts: "1.0" }, true)).toBe("1.0");
+    expect(
+      replyThreadFor("dm", { ts: "2.0", thread_ts: "1.0" }, false),
+    ).toBeUndefined();
+    expect(replyThreadFor("channel", { ts: "1.0" }, false)).toBeUndefined();
   });
 
   it("classifies Slack errors", () => {

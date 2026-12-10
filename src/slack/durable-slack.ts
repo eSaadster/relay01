@@ -14,8 +14,8 @@ import {
   AskTimeout,
   type ChatRuntime,
   DELIVERED_KIND,
+  type DurableFlags,
   DurableHost,
-  DurableFlags,
   DurableRouting,
   type DurableSetup,
   defaultStateDir,
@@ -44,6 +44,7 @@ import {
 import { splitMediaFromOutput } from "../media/parse.js";
 import { formatAttachmentsPrompt } from "./attachments-prompt.js";
 import { renderStepChecklist, type Step } from "./checklist.js";
+import type { CardMetadata } from "./live-card.js";
 import * as log from "./log.js";
 import type {
   DurableIntake,
@@ -53,7 +54,6 @@ import type {
   SlackFile,
 } from "./slack.js";
 import { splitSlackText } from "./split-message.js";
-import type { CardMetadata } from "./live-card.js";
 import type { Attachment } from "./store.js";
 
 export const RESTARTED_REPLY_NOTE =
@@ -94,6 +94,33 @@ export function isLocalCommand(text: string): boolean {
 
 export function channelOf(key: string): string {
   return key.split(":")[0];
+}
+
+export const ATTACH_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const DETACH_AFTER_MS = 6 * 60 * 60 * 1000;
+const SWEEP_EVERY_MS = 30 * 60 * 1000;
+
+export function shouldAttach(
+  entry: SessionEntry | undefined,
+  hasPending: boolean,
+  now: number,
+): boolean {
+  if (!entry) return false;
+  if (!entry.threadTs || hasPending) return true;
+  return now - (entry.touchedAt ?? 0) < ATTACH_WINDOW_MS;
+}
+
+export function stopCandidates(
+  keys: readonly string[],
+  base: string,
+  threadTs: string | undefined,
+  busy: (key: string) => boolean,
+): string[] | undefined {
+  const own = keys.filter((k) => k === base || k.startsWith(`${base}:`));
+  if (!own.length) return undefined;
+  const exact = threadTs ? `${base}:${threadTs}` : undefined;
+  if (exact && busy(exact)) return [exact];
+  return own.filter(busy);
 }
 
 function defined<T extends Record<string, string | undefined>>(
@@ -160,19 +187,32 @@ export class DurableSlack implements DurableIntake {
   private stopped = new Set<SubmissionId>();
   private owners = new Map<string, string>();
 
+  private sweeper?: NodeJS.Timeout;
+
   constructor(
     readonly flags: DurableFlags,
     readonly stateDir: string = defaultStateDir(),
+    readonly threadDms = false,
   ) {}
 
   static fromEnv(
-    options: { slackBase?: string; stateDir?: string; channels?: boolean } = {},
+    options: {
+      slackBase?: string;
+      stateDir?: string;
+      channels?: boolean;
+      agentDms?: boolean;
+    } = {},
   ): DurableSlack | undefined {
-    const flags = readDurableFlags(options.slackBase, options.channels);
+    const agentDms = options.agentDms ?? false;
+    const flags = readDurableFlags(
+      options.slackBase,
+      options.channels,
+      agentDms,
+    );
     const stateDir = options.stateDir ?? defaultStateDir();
     const known = new SessionMap(join(stateDir, SESSIONS_FILE)).keys();
     if (!flags.any && known.length === 0) return undefined;
-    return new DurableSlack(flags, stateDir);
+    return new DurableSlack(flags, stateDir, agentDms);
   }
 
   get sessions(): DurableHost["sessions"] | undefined {
@@ -191,7 +231,10 @@ export class DurableSlack implements DurableIntake {
     this.routing = new DurableRouting(this.flags, host.sessions);
     const pending = await host.pending();
     const keys = host.sessions.keys();
+    const now = Date.now();
     for (const key of keys) {
+      if (!shouldAttach(host.sessions.get(key), pending.has(key), now))
+        continue;
       try {
         await this.attach(key, pending.get(key));
       } catch (err) {
@@ -211,6 +254,8 @@ export class DurableSlack implements DurableIntake {
     await host.resume();
     this.harvester = new Harvester(host);
     void this.harvester.startup();
+    this.sweeper = setInterval(() => void this.sweep(), SWEEP_EVERY_MS);
+    this.sweeper.unref?.();
     const interrupted = [...pending.values()].reduce((n, s) => n + s.size, 0);
     console.log(
       `[durable] Ready: ${keys.length} conversation(s), ${interrupted} interrupted input(s); durable: ${this.flags.describe()}`,
@@ -218,6 +263,7 @@ export class DurableSlack implements DurableIntake {
   }
 
   async close() {
+    clearInterval(this.sweeper);
     await this.harvester?.close();
     await this.host?.close();
   }
@@ -233,7 +279,14 @@ export class DurableSlack implements DurableIntake {
     const text = event.text.replace(/<@[A-Z0-9]+>/gi, "").trim();
     if (isLocalCommand(text)) return undefined;
     const isDm = source === "dm";
-    const key = sessionKey({ channel: event.channel, user: event.user, isDm });
+    const threadTs =
+      isDm && this.threadDms ? (event.thread_ts ?? event.ts) : undefined;
+    const key = sessionKey({
+      channel: event.channel,
+      user: event.user,
+      isDm,
+      threadTs,
+    });
     const known = host.sessions.get(key);
     let folder = known?.folder;
     if (!folder) {
@@ -244,6 +297,7 @@ export class DurableSlack implements DurableIntake {
         user: event.user,
         isDm,
         folder,
+        threadTs,
       });
       if (route === "legacy") return undefined;
       if (route === "refused") {
@@ -263,9 +317,11 @@ export class DurableSlack implements DurableIntake {
         user: event.user,
         isDm,
         folder,
+        threadTs,
       });
       const entry = host.sessions.get(key);
       if (!entry) throw new Error(`No durable session for ${key}`);
+      if (threadTs) host.sessions.touch(key);
       if (await host.existing(entry.conversationId, requestId)) {
         console.log(
           `[durable ${key}] ${requestId} was already submitted; ignoring the redelivery`,
@@ -279,7 +335,9 @@ export class DurableSlack implements DurableIntake {
       );
       const data = defined({
         channel: event.channel,
-        threadTs: isDm ? event.thread_ts : (event.thread_ts ?? event.ts),
+        threadTs: isDm
+          ? (threadTs ?? event.thread_ts)
+          : (event.thread_ts ?? event.ts),
         user: event.user,
         source,
       });
@@ -319,21 +377,48 @@ export class DurableSlack implements DurableIntake {
     channel: string;
     user?: string;
     isDm: boolean;
+    threadTs?: string;
   }): Promise<"stopped" | "idle" | undefined> {
     const host = this.host;
     if (!host) return undefined;
     let key: string;
     try {
-      key = sessionKey(target);
+      key = sessionKey({ ...target, threadTs: undefined });
     } catch {
       return undefined;
     }
-    if (!host.sessions.get(key)) return undefined;
-    const runtime = host.runtimes.get(key);
-    if (!runtime?.busy) return "idle";
-    for (const id of runtime.currentInputs()) this.stopped.add(id);
-    await runtime.stopCurrentRun();
+    const keys = stopCandidates(
+      host.sessions.keys(),
+      key,
+      target.isDm && this.threadDms ? target.threadTs : undefined,
+      (k) => host.runtimes.get(k)?.busy ?? false,
+    );
+    if (!keys) return undefined;
+    if (!keys.length) return "idle";
+    for (const k of keys) {
+      const runtime = host.runtimes.get(k);
+      if (!runtime) continue;
+      for (const id of runtime.currentInputs()) this.stopped.add(id);
+      await runtime.stopCurrentRun();
+    }
     return "stopped";
+  }
+
+  private async sweep(): Promise<void> {
+    const host = this.host;
+    if (!host) return;
+    const now = Date.now();
+    for (const [key, runtime] of [...host.runtimes]) {
+      const entry = host.sessions.get(key);
+      if (!entry?.threadTs || runtime.busy) continue;
+      if (now - (entry.touchedAt ?? 0) < DETACH_AFTER_MS) continue;
+      try {
+        await host.detach(key);
+        console.log(`[durable ${key}] Detached idle thread session`);
+      } catch (err) {
+        console.error(`[durable ${key}] Could not detach: ${err}`);
+      }
+    }
   }
 
   async note(
@@ -501,9 +586,9 @@ export class DurableSlack implements DurableIntake {
       timeoutMs,
       isPaused: () => deps.approvalPending(folder),
       onStart: () => {
-        this.owners.set(folder, requestId);
-        setUploadFunction(folder, upload);
-        setBlockRenderer(folder, render);
+        this.owners.set(runtime.key, requestId);
+        setUploadFunction(runtime.key, upload);
+        setBlockRenderer(runtime.key, render);
       },
       onToolActivity: (activity) => {
         const label = formatToolName(activity.toolName);
@@ -608,10 +693,10 @@ export class DurableSlack implements DurableIntake {
         );
       }
     } finally {
-      if (this.owners.get(folder) === requestId) {
-        this.owners.delete(folder);
-        setUploadFunction(folder, null);
-        setBlockRenderer(folder, null);
+      if (this.owners.get(runtime.key) === requestId) {
+        this.owners.delete(runtime.key);
+        setUploadFunction(runtime.key, null);
+        setBlockRenderer(runtime.key, null);
       }
     }
   }

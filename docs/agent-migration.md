@@ -113,6 +113,15 @@ Exit: `pnpm build`/`test` are clean; staging logs the new events; production beh
 
 ## Phase 2: Threaded conversations (sessions)
 
+**Status (2026-12-10): built, being tested on staging.** How it was built:
+- When agent mode covers DMs (`dm`/`all`), **every DM goes through durable** (`DurableFlags.dms`), keyed `D…:U…:<thread root ts>`. The folder stays `@user`, so scratchpad/memory are shared, and the harvester writes each thread's facts back to the folder after 2h idle.
+- The legacy `D…:U…` key stays the folder's home session for notes/events (`keyOfFolder` ignores thread keys) until Phase 7.
+- Upload/card renderers are keyed by durable session key (`renderKey`), so concurrent DM threads don't steal each other's renderer.
+- `stop` targets the thread it's typed in; if that thread is idle, it stops every busy thread of the user's DM.
+- At boot, thread sessions are attached only if they were touched in the last 24h or have pending input; a sweeper detaches thread runtimes idle for 6h+ (they re-attach on the next message).
+- Replies are threaded on agent surfaces (`replyThreadFor`): DMs in `dm`/`all`, channel mentions in `all`. Uploads go to the same thread.
+- Channels keep one durable conversation per channel (D1 only covers DMs).
+
 1. **DM replies go into threads.** In `createContext`, use `replyThreadTs = event.thread_ts ?? event.ts` for DMs in agent mode. Apply the same rule to `DurableSlack.intake` (`durable-slack.ts:282`) and to `files.uploadV2` (pass `thread_ts`).
 2. **Channel mentions** reply in the mention's thread (D2). Thread subscription (`subscribeThread`) keeps working unchanged.
 3. **Session keying (D1b).**

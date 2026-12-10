@@ -17,6 +17,7 @@ export interface SetupOptions {
   notify?: (message: string) => Promise<void>;
   channelId?: string;
   canvas?: CanvasCallbacks;
+  renderKey?: string;
 }
 
 export async function buildDurableSetup(
@@ -47,6 +48,7 @@ export async function buildDurableSetup(
       canvas: options.canvas,
       userId: options.isDm ? options.userId : undefined,
       consolidateLlm: callSummarizerWithAgent,
+      renderKey: options.renderKey,
     }),
     ...registry.getAllTools(),
   ];

@@ -55,13 +55,14 @@ export interface SessionContext {
   sessionName: string;
   sessionCwd: string;
   sessionRoot: string;
+  renderKey?: string;
 }
 
 /**
  * Create session context for a given session name.
  * Ensures the scratchpad directory exists.
  */
-export function createSessionContext(sessionName: string): SessionContext {
+export function createSessionContext(sessionName: string, renderKey?: string): SessionContext {
   const sessionRoot = path.join(SLACK_BASE_PATH, sessionName);
   const sessionCwd = path.join(sessionRoot, "scratchpad");
   // Ensure scratchpad exists
@@ -70,7 +71,7 @@ export function createSessionContext(sessionName: string): SessionContext {
   } catch {
     // ignore
   }
-  return { sessionName, sessionCwd, sessionRoot };
+  return { sessionName, sessionCwd, sessionRoot, ...(renderKey ? { renderKey } : {}) };
 }
 
 function realResolve(p: string): string {
@@ -899,7 +900,7 @@ function createAttachTool(ctx: SessionContext): AgentTool<typeof attachSchema, u
     description: "Upload a file to the current Slack channel. Use this to share images, documents, or any files with the user.",
     parameters: attachSchema,
     execute: async (_toolCallId, params, signal): Promise<AgentToolResult<undefined>> => {
-      const uploadFunction = uploadFunctions.get(ctx.sessionName);
+      const uploadFunction = uploadFunctions.get(ctx.renderKey ?? ctx.sessionName);
       if (!uploadFunction) {
         return {
           content: [{ type: "text", text: "Error: File upload not available in this context" }],
@@ -1040,7 +1041,7 @@ function createRenderUiTool(ctx: SessionContext): AgentTool<typeof renderUiSchem
       "Render structured UI (item cards with status/links, table, key/value fields, unicode bar chart, context line, and/or buttons) inline in Slack via Block Kit. Use `cards` for lists of issues, pages, or incidents. Set `source` to make a live card that users can refresh, filter or page with replay buttons without another model turn. Call this as your FINAL action for a turn because it replaces the current message. Do not also print the same data as plain text.",
     parameters: renderUiSchema,
     execute: async (_toolCallId, params: Static<typeof renderUiSchema>): Promise<AgentToolResult<undefined>> => {
-      const blockRenderer = blockRenderers.get(ctx.sessionName);
+      const blockRenderer = blockRenderers.get(ctx.renderKey ?? ctx.sessionName);
       if (!blockRenderer) {
         return {
           content: [{ type: "text", text: "UI rendering is not available in this context." }],
@@ -1131,7 +1132,7 @@ function createRenderChartTool(ctx: SessionContext): AgentTool<typeof renderChar
         const png = await sharp(Buffer.from(svg), { density: 144 }).png().toBuffer();
         await fs.writeFile(outputPath, png);
 
-        const uploadFunction = uploadFunctions.get(ctx.sessionName);
+        const uploadFunction = uploadFunctions.get(ctx.renderKey ?? ctx.sessionName);
         let note = "";
         if (uploadFunction) {
           await uploadFunction(outputPath, params.title ? `${params.title}.png` : undefined);
@@ -1206,7 +1207,7 @@ function createRenderDiagramTool(ctx: SessionContext): AgentTool<typeof renderDi
         const outputPath = path.join(outputDir, filename.endsWith(".png") ? filename : `${filename}.png`);
         await fs.writeFile(outputPath, png);
 
-        const uploadFunction = uploadFunctions.get(ctx.sessionName);
+        const uploadFunction = uploadFunctions.get(ctx.renderKey ?? ctx.sessionName);
         if (uploadFunction) {
           await uploadFunction(outputPath);
           return { content: [{ type: "text", text: `Diagram rendered and uploaded.\nPath: ${outputPath}` }], details: undefined };
@@ -2217,9 +2218,10 @@ export function createTools(
     userId?: string;
     /** LLM caller used to consolidate memory once a scope's inbox fills. */
     consolidateLlm?: (prompt: string) => Promise<string>;
+    renderKey?: string;
   }
 ): AgentTool<any>[] {
-  const ctx = createSessionContext(sessionName);
+  const ctx = createSessionContext(sessionName, options?.renderKey);
   const tools: AgentTool<any>[] = [
     createReadFileTool(ctx),
     createWriteFileTool(ctx),

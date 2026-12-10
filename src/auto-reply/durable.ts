@@ -40,6 +40,7 @@ import {
   defineTool,
   type EntryId,
   type EntryRecord,
+  type Extension,
   GenerationTask,
   Harness,
   hook,
@@ -109,6 +110,7 @@ export interface SlackTarget {
   user?: string;
   isDm: boolean;
   folder: string;
+  threadTs?: string;
 }
 
 export interface SessionEntry {
@@ -116,17 +118,24 @@ export interface SessionEntry {
   folder: string;
   userId?: string;
   isDm: boolean;
+  threadTs?: string;
+  touchedAt?: number;
 }
 
 export class RefusedSession extends Error {}
 
 export function sessionKey(
-  target: Pick<SlackTarget, "channel" | "user" | "isDm">,
+  target: Pick<SlackTarget, "channel" | "user" | "isDm" | "threadTs">,
 ): string {
   if (!target.isDm) return target.channel;
   if (!target.user)
     throw new RefusedSession(`DM ${target.channel} has no user id`);
-  return `${target.channel}:${target.user}`;
+  const base = `${target.channel}:${target.user}`;
+  return target.threadTs ? `${base}:${target.threadTs}` : base;
+}
+
+export function isThreadKey(key: string): boolean {
+  return key.split(":").length > 2;
 }
 
 export function isFallbackFolder(folder: string, user?: string): boolean {
@@ -169,6 +178,11 @@ export class SessionMap {
     if (this.file)
       writeAtomic(this.file, JSON.stringify(this.entries, null, 2));
   }
+
+  touch(key: string, at = Date.now()) {
+    const entry = this.entries[key];
+    if (entry) this.set(key, { ...entry, touchedAt: at });
+  }
 }
 
 export class StreamedReplies {
@@ -205,25 +219,29 @@ export class DurableFlags {
     readonly on: ReadonlySet<string> = new Set(),
     readonly off: ReadonlySet<string> = new Set(),
     readonly channels = false,
+    readonly dms = false,
   ) {}
 
   wants(folder: string): boolean {
+    if (this.dms && folder.startsWith("@")) return true;
     if (this.off.has(folder)) return false;
     return this.on.has(folder) || (this.channels && folder.startsWith("#"));
   }
 
   mayInclude(isDm: boolean): boolean {
     if (!isDm && this.channels) return true;
+    if (isDm && this.dms) return true;
     const prefix = isDm ? "@" : "#";
     return [...this.on].some((folder) => folder.startsWith(prefix));
   }
 
   get any(): boolean {
-    return this.channels || this.on.size > 0;
+    return this.channels || this.dms || this.on.size > 0;
   }
 
   describe(): string {
     const parts = [...this.on];
+    if (this.dms) parts.unshift("all DMs");
     if (this.channels)
       parts.unshift(
         `all channels${this.off.size ? ` except ${[...this.off].join(", ")}` : ""}`,
@@ -235,6 +253,7 @@ export class DurableFlags {
 export function readDurableFlags(
   slackBase: string = SLACK_BASE,
   channels = process.env.DURABLE_CHANNELS !== "false",
+  dms = false,
 ): DurableFlags {
   const on = new Set<string>();
   const off = new Set<string>();
@@ -255,7 +274,7 @@ export function readDurableFlags(
       console.warn(`[durable] Could not read ${file}: ${err}`);
     }
   }
-  return new DurableFlags(on, off, channels);
+  return new DurableFlags(on, off, channels, dms);
 }
 
 export class DurableRouting {
@@ -895,6 +914,7 @@ export interface DurableHostOptions {
 
 export class DurableHost {
   readonly runtimes = new Map<string, ChatRuntime>();
+  private extensions = new Map<string, Extension>();
   private known = new Map<string, Map<string, Model<Api>>>();
   private closing = false;
 
@@ -949,7 +969,18 @@ export class DurableHost {
   keyOfFolder(folder: string): string | undefined {
     return this.sessions
       .keys()
-      .find((key) => this.sessions.get(key)?.folder === folder);
+      .find(
+        (key) => !isThreadKey(key) && this.sessions.get(key)?.folder === folder,
+      );
+  }
+
+  async detach(key: string): Promise<void> {
+    const runtime = this.runtimes.get(key);
+    this.runtimes.delete(key);
+    await runtime?.close();
+    const extension = this.extensions.get(key);
+    this.extensions.delete(key);
+    if (extension) this.registry.uninstall(extension);
   }
 
   existing(
@@ -1042,6 +1073,7 @@ export class DurableHost {
       folder: target.folder,
       isDm: target.isDm,
       ...(target.isDm && target.user ? { userId: target.user } : {}),
+      ...(target.isDm && target.threadTs ? { threadTs: target.threadTs } : {}),
     };
     this.sessions.set(key, entry);
     return { key, entry };
@@ -1092,7 +1124,10 @@ export class DurableHost {
         }),
       ],
     });
+    const previous = this.extensions.get(key);
+    if (previous) this.registry.uninstall(previous);
     this.registry.install(extension);
+    this.extensions.set(key, extension);
     const conversation = await this.harness.conversation(
       entry.conversationId,
       ctx,

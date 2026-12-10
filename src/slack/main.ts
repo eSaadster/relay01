@@ -21,7 +21,7 @@ import { loadScratchpad, saveScratchpad } from "../auto-reply/pi-agent-scratchpa
 import { applyFeedbackToScratchpad } from "../auto-reply/feedback.js";
 import { buildDurableSetup } from "../auto-reply/durable-setup.js";
 import { channelOf, DurableSlack, EVENT_KIND, NOTE_KIND } from "./durable-slack.js";
-import { parseAgentMode } from "./agent-mode.js";
+import { parseAgentMode, usesAgentSurface } from "./agent-mode.js";
 import type { AgentEvent } from "./agent-events.js";
 
 const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN || process.env.MOM_SLACK_APP_TOKEN;
@@ -72,8 +72,8 @@ const piTimeoutMs = Number(process.env.PI_TIMEOUT_MS) || 120000;
 // Track active runs per channel to prevent concurrent executions
 const activeRuns = new Set<string>();
 
-const durable = DurableSlack.fromEnv();
 const agentMode = parseAgentMode(process.env.SLACK_AGENT_MODE);
+const durable = DurableSlack.fromEnv({ agentDms: usesAgentSurface(agentMode, "dm") });
 console.log(`[agent] Mode: ${agentMode}`);
 
 async function onAgentEvent(e: AgentEvent): Promise<void> {
@@ -102,7 +102,7 @@ async function handleMessage(ctx: SlackContext, source: "channel" | "dm"): Promi
 	// Check for stop command
 	if (messageText === "stop") {
 		const durableStop = durable
-			? await durable.stop({ channel: ctx.message.channel, user: ctx.message.user, isDm: source === "dm" })
+			? await durable.stop({ channel: ctx.message.channel, user: ctx.message.user, isDm: source === "dm", threadTs: ctx.message.threadTs })
 			: undefined;
 		if (durableStop === "stopped") {
 			log.logStopRequest(logCtx);
@@ -451,6 +451,7 @@ const bot = new MomBot(
 		},
 		onSlashCommand: handleSlashCommand,
 		onAgentEvent,
+		agentMode,
 		durable,
 	},
 );
@@ -507,6 +508,7 @@ const bot = new MomBot(
 					notify: (message) => piAgentConfig.notifyFn!(entry.folder, message),
 					channelId: channelOf(key),
 					canvas: createCanvasCallbacks(bot.getWebClient()),
+					renderKey: key,
 				}),
 			folderOf: (event, source) => bot.sessionFolder(event, source),
 			resolveFolder: (folder) => bot.resolveFolder(folder),

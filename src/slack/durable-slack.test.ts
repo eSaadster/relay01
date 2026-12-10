@@ -25,10 +25,13 @@ import {
 } from "../auto-reply/durable.js";
 import { EventsWatcher } from "../auto-reply/events/watcher.js";
 import {
+  DETACH_AFTER_MS,
   DurableSlack,
   EVENT_KIND,
   LOST_NOTE,
   type SlackWeb,
+  shouldAttach,
+  stopCandidates,
 } from "./durable-slack.js";
 import type { SlackContext, SlackEventInput } from "./slack.js";
 
@@ -174,10 +177,12 @@ async function startRelay(
   stateDir: string,
   web: FakeWeb,
   tools: AgentTool<any>[] = [],
+  threadDms = false,
 ) {
   const relay = new DurableSlack(
     new DurableFlags(new Set(["#ops", "@alice"])),
     stateDir,
+    threadDms,
   );
   await relay.start({
     web: web as unknown as SlackWeb,
@@ -398,5 +403,66 @@ describe("DurableSlack", () => {
         new SessionMap(null),
       ).route({ channel: "C5", user: "U5", isDm: false, folder: "#plain" }),
     ).toBe("legacy");
+  });
+});
+
+describe("agent DM threads", () => {
+  it("gives each DM thread its own conversation, sharing the user folder", async () => {
+    const web = fakeWeb();
+    const stateDir = tempDir();
+    const relay = await startRelay(stateDir, web, [], true);
+    faux.setResponses([
+      fauxAssistantMessage("one"),
+      fauxAssistantMessage("two"),
+      fauxAssistantMessage("one again"),
+    ]);
+    const dm = (text: string, ts: string, thread_ts?: string) => ({
+      text,
+      channel: "D1",
+      user: "U1",
+      ts,
+      ...(thread_ts ? { thread_ts } : {}),
+    });
+    const t1 = slackTs();
+    const t2 = slackTs(1);
+    for (const event of [
+      dm("first", t1),
+      dm("second", t2),
+      dm("follow-up", slackTs(2), t1),
+    ]) {
+      const { ctx } = fakeContext(web, event);
+      await (await relay.intake(event, "dm"))?.run?.(ctx);
+    }
+    const sessions = new SessionMap(join(stateDir, "durable-sessions.json"));
+    expect(sessions.keys().sort()).toEqual([`D1:U1:${t1}`, `D1:U1:${t2}`]);
+    expect(sessions.get(`D1:U1:${t1}`)?.conversationId).not.toBe(
+      sessions.get(`D1:U1:${t2}`)?.conversationId,
+    );
+    expect(sessions.get(`D1:U1:${t1}`)?.folder).toBe("@alice");
+  });
+
+  it("stops the named thread, or every busy thread of the DM", () => {
+    const keys = ["D1:U1", "D1:U1:1.0", "D1:U1:2.0", "D2:U2:3.0"];
+    const busy = (k: string) => k !== "D1:U1";
+    expect(stopCandidates(keys, "D1:U1", "1.0", busy)).toEqual(["D1:U1:1.0"]);
+    expect(stopCandidates(keys, "D1:U1", undefined, busy)).toEqual([
+      "D1:U1:1.0",
+      "D1:U1:2.0",
+    ]);
+    expect(stopCandidates(keys, "D9:U9", undefined, busy)).toBeUndefined();
+  });
+
+  it("attaches only recent or pending thread sessions at startup", () => {
+    const now = Date.now();
+    const entry = { conversationId: "c" as never, folder: "@a", isDm: true };
+    expect(shouldAttach(entry, false, now)).toBe(true);
+    const stale = {
+      ...entry,
+      threadTs: "1.0",
+      touchedAt: now - 2 * DETACH_AFTER_MS * 4,
+    };
+    expect(shouldAttach(stale, false, now)).toBe(false);
+    expect(shouldAttach(stale, true, now)).toBe(true);
+    expect(shouldAttach({ ...stale, touchedAt: now }, false, now)).toBe(true);
   });
 });

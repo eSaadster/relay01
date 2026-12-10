@@ -4,6 +4,7 @@ import { readFileSync } from "fs";
 import { basename } from "path";
 import { AgentApi } from "./agent-api.js";
 import { AGENT_EVENT_TYPES, type AgentEvent, parseAgentEvent } from "./agent-events.js";
+import { type AgentMode, usesAgentSurface } from "./agent-mode.js";
 import * as log from "./log.js";
 import { splitSlackText } from "./split-message.js";
 import { type CardMetadata, clickPrompt } from "./live-card.js";
@@ -16,6 +17,7 @@ export interface SlackMessage {
 	userName?: string; // user handle
 	channel: string; // channel ID
 	ts: string; // timestamp (for threading)
+	threadTs?: string;
 	attachments: Attachment[]; // file attachments
 }
 
@@ -110,6 +112,7 @@ export interface MomBotConfig {
 	onBlockAction?: OnBlockAction;
 	onSlashCommand?: OnSlashCommand;
 	onAgentEvent?: OnAgentEvent;
+	agentMode?: AgentMode;
 	durable?: DurableIntake;
 }
 
@@ -122,6 +125,15 @@ export interface UserInfo {
 	id: string;
 	userName: string;
 	displayName: string;
+}
+
+export function replyThreadFor(
+	source: "channel" | "dm",
+	event: { ts: string; thread_ts?: string },
+	agentSurface: boolean,
+): string | undefined {
+	if (agentSurface) return event.thread_ts ?? event.ts;
+	return source === "channel" ? event.thread_ts : undefined;
 }
 
 export class MomBot {
@@ -144,6 +156,7 @@ export class MomBot {
 	private onBlockAction?: OnBlockAction;
 	private onSlashCommand?: OnSlashCommand;
 	private onAgentEvent?: OnAgentEvent;
+	private agentMode: AgentMode;
 	private durable?: DurableIntake;
 
 	constructor(handler: MomHandler, config: MomBotConfig) {
@@ -153,6 +166,7 @@ export class MomBot {
 		this.onBlockAction = config.onBlockAction;
 		this.onSlashCommand = config.onSlashCommand;
 		this.onAgentEvent = config.onAgentEvent;
+		this.agentMode = config.agentMode ?? "off";
 		this.socketClient = new SocketModeClient({ appToken: config.appToken });
 		this.webClient = new WebClient(config.botToken);
 		this.store = new ChannelStore({
@@ -494,6 +508,7 @@ export class MomBot {
 					channel: slackEvent.channel,
 					user: slackEvent.user,
 					ts: slackEvent.ts,
+					thread_ts: slackEvent.thread_ts,
 					files: slackEvent.files,
 				}, "dm", ticket?.folder);
 				if (ticket?.run) await ticket.run(ctx);
@@ -718,8 +733,8 @@ export class MomBot {
 		thread_ts?: string;
 		files?: Array<{ name: string; url_private_download?: string; url_private?: string }>;
 	}, source: "channel" | "dm", folder?: string): Promise<SlackContext> {
-		// When the trigger came from inside a thread, respond in that thread.
-		const replyThreadTs = source === "channel" ? event.thread_ts : undefined;
+		const agentSurface = usesAgentSurface(this.agentMode, source);
+		const replyThreadTs = replyThreadFor(source, event, agentSurface);
 		const rawText = event.text;
 		const text = rawText.replace(/<@[A-Z0-9]+>/gi, "").trim();
 
@@ -824,6 +839,7 @@ export class MomBot {
 				userName,
 				channel: event.channel,
 				ts: event.ts,
+				threadTs: event.thread_ts,
 				attachments,
 			},
 			channelName,
@@ -893,12 +909,10 @@ export class MomBot {
 				const fileName = title || basename(filePath);
 				const fileContent = readFileSync(filePath);
 
-				await this.webClient.files.uploadV2({
-					channel_id: event.channel,
-					file: fileContent,
-					filename: fileName,
-					title: fileName,
-				});
+				const upload = { channel_id: event.channel, file: fileContent, filename: fileName, title: fileName };
+				await this.webClient.files.uploadV2(
+					agentSurface && replyThreadTs ? { ...upload, thread_ts: replyThreadTs } : upload,
+				);
 			},
 			replaceMessage: async (text: string) => {
 				updatePromise = updatePromise.then(async () => {
