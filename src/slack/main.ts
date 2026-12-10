@@ -22,6 +22,10 @@ import { applyFeedbackToScratchpad } from "../auto-reply/feedback.js";
 import { buildDurableSetup } from "../auto-reply/durable-setup.js";
 import { channelOf, DurableSlack, EVENT_KIND, NOTE_KIND } from "./durable-slack.js";
 import { parseAgentMode, usesAgentSurface } from "./agent-mode.js";
+import { AgentSessions } from "./agent-sessions.js";
+import type { AgentApi } from "./agent-api.js";
+import { defaultStateDir } from "../auto-reply/durable.js";
+import { callSummarizerWithAgent } from "../auto-reply/pi-agent-summarizer.js";
 import type { AgentEvent } from "./agent-events.js";
 
 const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN || process.env.MOM_SLACK_APP_TOKEN;
@@ -74,12 +78,38 @@ const activeRuns = new Set<string>();
 
 const agentMode = parseAgentMode(process.env.SLACK_AGENT_MODE);
 const durable = DurableSlack.fromEnv({ agentDms: usesAgentSurface(agentMode, "dm") });
+const agentSessions: AgentSessions | undefined =
+	agentMode === "off"
+		? undefined
+		: new AgentSessions(join(defaultStateDir(), "agent-threads.json"), {
+				api: (): AgentApi | undefined => (agentReady ? bot.agentApi() : undefined),
+				llm: callSummarizerWithAgent,
+				warn: (message) => log.logWarning(message),
+			});
+let agentReady = false;
 console.log(`[agent] Mode: ${agentMode}`);
 
 async function onAgentEvent(e: AgentEvent): Promise<void> {
 	const where = "threadTs" in e ? `${e.channel}:${e.threadTs}` : (e.channel ?? "-");
 	const extra = e.kind === "title_changed" ? ` "${e.title}"` : "entities" in e ? ` entities=${e.entities.length}` : "";
 	console.log(`[agent] ${e.kind} ${where} user=${"user" in e ? (e.user ?? "-") : "-"}${extra}`);
+	if (e.kind === "session_stopped") await onSessionStopped(e.channel, e.user, e.threadTs);
+	else if (e.kind === "title_changed") agentSessions?.userRenamed(e.channel, e.threadTs, e.title);
+}
+
+const recentStops = new Map<string, number>();
+
+async function onSessionStopped(channel: string, user: string, threadTs: string): Promise<void> {
+	const key = `${channel}:${threadTs}`;
+	const now = Date.now();
+	for (const [k, at] of recentStops) if (now - at > 15_000) recentStops.delete(k);
+	if (recentStops.has(key)) return;
+	recentStops.set(key, now);
+	const result = durable
+		? await durable.stop({ channel, user, isDm: channel.startsWith("D"), threadTs, exact: true })
+		: undefined;
+	console.log(`[agent] stop ${key}: ${result ?? "no durable session"}`);
+	if (result !== "stopped") await agentSessions?.release([key]);
 }
 
 async function handleMessage(ctx: SlackContext, source: "channel" | "dm"): Promise<void> {
@@ -459,6 +489,7 @@ const bot = new MomBot(
 		onSlashCommand: handleSlashCommand,
 		onAgentEvent,
 		agentMode,
+		agentSessions,
 		durable,
 	},
 );
@@ -467,6 +498,15 @@ const bot = new MomBot(
 (async () => {
 	await initializeSkills();
 	await (durable ? bot.prepare() : bot.start());
+	agentReady = true;
+	if (agentSessions) {
+		const leftover = agentSessions.processing();
+		if (leftover.length) {
+			console.log(`[agent] Clearing ${leftover.length} session status(es) left over from the last run`);
+			await agentSessions.release(leftover);
+		}
+		setInterval(() => void agentSessions.release(agentSessions.stuck()), 30 * 60 * 1000).unref();
+	}
 
 	// Helper to resolve session name to channel ID
 	const getSessionChannelId = async (sessionName: string) => {
@@ -521,6 +561,9 @@ const bot = new MomBot(
 			resolveFolder: (folder) => bot.resolveFolder(folder),
 			planAttachments: (folder, files, ts) => bot.store.planAttachments(folder, files, ts),
 			approvalPending: (folder) => getApprovalManager().hasPendingForSession(folder),
+			onDelivered: async (channel, threadTs) => {
+				if (threadTs && agentSessions?.get(channel, threadTs)) await agentSessions.release([`${channel}:${threadTs}`]);
+			},
 			timeoutMs: piTimeoutMs,
 			selfCorrect: process.env.SELF_CORRECT !== "false",
 		});

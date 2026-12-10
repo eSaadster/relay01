@@ -4,6 +4,7 @@ import { readFileSync } from "fs";
 import { basename } from "path";
 import { AgentApi } from "./agent-api.js";
 import { createAgentContext } from "./agent-context.js";
+import type { AgentSessions } from "./agent-sessions.js";
 import { AGENT_EVENT_TYPES, type AgentEvent, parseAgentEvent } from "./agent-events.js";
 import { type AgentMode, usesAgentSurface } from "./agent-mode.js";
 import * as log from "./log.js";
@@ -122,6 +123,7 @@ export interface MomBotConfig {
 	onSlashCommand?: OnSlashCommand;
 	onAgentEvent?: OnAgentEvent;
 	agentMode?: AgentMode;
+	agentSessions?: AgentSessions;
 	durable?: DurableIntake;
 }
 
@@ -166,6 +168,7 @@ export class MomBot {
 	private onSlashCommand?: OnSlashCommand;
 	private onAgentEvent?: OnAgentEvent;
 	private agentMode: AgentMode;
+	private agentSessions?: AgentSessions;
 	private durable?: DurableIntake;
 
 	constructor(handler: MomHandler, config: MomBotConfig) {
@@ -176,6 +179,7 @@ export class MomBot {
 		this.onSlashCommand = config.onSlashCommand;
 		this.onAgentEvent = config.onAgentEvent;
 		this.agentMode = config.agentMode ?? "off";
+		this.agentSessions = config.agentSessions;
 		this.socketClient = new SocketModeClient({ appToken: config.appToken });
 		this.webClient = new WebClient(config.botToken);
 		this.store = new ChannelStore({
@@ -983,6 +987,8 @@ export class MomBot {
 				if (ts) await this.store.logBotResponse(event.channel, text, ts);
 			},
 			warn: (message) => log.logWarning(message),
+			onTurnStart: async (prompt) => this.agentSessions?.turnStarted(event.channel, threadTs, prompt),
+			onTurnEnd: async (prompt, answer) => this.agentSessions?.turnEnded(event.channel, threadTs, prompt, answer),
 		});
 	}
 

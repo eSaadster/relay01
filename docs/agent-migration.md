@@ -180,6 +180,18 @@ Exit: on staging, a multi-tool DM turn streams text, shows plan tasks and finish
 
 ## Phase 4: Session lifecycle
 
+**Status (2026-12-10): built, being tested on staging.**
+- Stop button: `agent_session_stopped` → `DurableSlack.stop({ exact: true })` stops only that thread's run. The reply flow then appends `_Stopped_`, marks open tasks `error` and sets `active`. If nothing was running, the session is set `active` directly. Repeat events within 15 s are ignored.
+- Titles (`src/slack/agent-sessions.ts`, state in `<stateDir>/agent-threads.json`):
+  - a quick title from the first prompt at the first turn;
+  - one refined 3–6 word title from the summarizer model after the first answer;
+  - `agent_session_title_changed` marks a title as the user's, which is never overwritten.
+- Restart recovery:
+  - at boot, every thread still marked processing is set `active`;
+  - durable delivery after a restart sets the thread `active`;
+  - if `chat.update` on a placeholder or stream fails, the reply is posted in the thread instead.
+- Sweeper: every 30 min, any thread processing for over 1 h is set `active`.
+
 1. **Stop button.** `agent_session_stopped`, then:
    - resolve the session from `channel`+`thread_ts`;
    - call `DurableSlack.stop` (or `manager.resetSession` on the legacy path);

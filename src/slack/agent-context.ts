@@ -24,6 +24,8 @@ export interface AgentContextOptions {
   }): Promise<string | undefined>;
   logBotResponse(text: string, ts: string | undefined): Promise<void>;
   warn(message: string): void;
+  onTurnStart?(prompt: string): Promise<void>;
+  onTurnEnd?(prompt: string, answer: string): Promise<void>;
 }
 
 export function textDelta(
@@ -83,6 +85,7 @@ export function createAgentContext(
   let flushTimer: NodeJS.Timeout | undefined;
   let refresher: NodeJS.Timeout | undefined;
   let rendered = false;
+  let answer = "";
   let queue: Promise<void> = Promise.resolve();
   const tasks = new Map<string, StepUpdate>();
   const steps: Step[] = [];
@@ -192,6 +195,10 @@ export function createAgentContext(
     await enqueue(async () => {
       if (!statusSet) statusSet = await setStatus("processing");
     });
+    if (!degraded)
+      void opts
+        .onTurnStart?.(legacy.message.text)
+        .catch((err) => opts.warn(`turn start: ${err}`));
   };
 
   const finish = async () => {
@@ -211,6 +218,10 @@ export function createAgentContext(
       else await setStatus("active");
     });
     running = false;
+    if (!degraded)
+      void opts
+        .onTurnEnd?.(legacy.message.text, answer)
+        .catch((err) => opts.warn(`turn end: ${err}`));
   };
 
   return {
@@ -218,6 +229,7 @@ export function createAgentContext(
     respond: async (text, log = true) => {
       if (!running || degraded) return legacy.respond(text, log);
       await flushNow();
+      answer = text;
       await enqueue(async () => {
         const rest = finalRemainder(shown, text, anyText);
         if (rest.trim()) await sendText(rest);

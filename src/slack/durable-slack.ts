@@ -115,11 +115,13 @@ export function stopCandidates(
   base: string,
   threadTs: string | undefined,
   busy: (key: string) => boolean,
+  exactOnly = false,
 ): string[] | undefined {
   const own = keys.filter((k) => k === base || k.startsWith(`${base}:`));
   if (!own.length) return undefined;
   const exact = threadTs ? `${base}:${threadTs}` : undefined;
   if (exact && busy(exact)) return [exact];
+  if (exactOnly && exact) return [];
   return own.filter(busy);
 }
 
@@ -145,6 +147,7 @@ export interface DurableSlackDeps {
     timestamp: string,
   ): Attachment[];
   approvalPending(folder: string): boolean;
+  onDelivered?(channel: string, threadTs: string | undefined): Promise<void>;
   timeoutMs: number;
   timeoutMultiplier?: number;
   selfCorrect: boolean;
@@ -378,6 +381,7 @@ export class DurableSlack implements DurableIntake {
     user?: string;
     isDm: boolean;
     threadTs?: string;
+    exact?: boolean;
   }): Promise<"stopped" | "idle" | undefined> {
     const host = this.host;
     if (!host) return undefined;
@@ -392,6 +396,7 @@ export class DurableSlack implements DurableIntake {
       key,
       target.isDm && this.threadDms ? target.threadTs : undefined,
       (k) => host.runtimes.get(k)?.busy ?? false,
+      target.exact,
     );
     if (!keys) return undefined;
     if (!keys.length) return "idle";
@@ -868,13 +873,20 @@ export class DurableSlack implements DurableIntake {
       const channel = data.channel;
       const chunks = splitSlackText(cleaned || "_(see attached)_");
       let ts = placeholder;
-      if (placeholder)
-        await deps.web.chat.update({
-          channel,
-          ts: placeholder,
-          text: chunks[0],
-        });
-      else
+      const updated =
+        !!placeholder &&
+        (await deps.web.chat
+          .update({ channel, ts: placeholder, text: chunks[0] })
+          .then(
+            () => true,
+            (err) => {
+              console.error(
+                `[durable ${key}] Could not update placeholder for ${requestId}; posting instead: ${err}`,
+              );
+              return false;
+            },
+          ));
+      if (!updated)
         ts = (
           await deps.web.chat.postMessage({
             channel,
@@ -907,6 +919,7 @@ export class DurableSlack implements DurableIntake {
       }
       await this.markDelivered(runtime, requestId, ts, also);
       this.streamed.delete(base);
+      await deps.onDelivered?.(channel, data.threadTs).catch(() => {});
       console.log(
         `[durable ${key}] Delivered ${requestId} after a restart${placeholder ? " (updated its placeholder)" : ""}`,
       );

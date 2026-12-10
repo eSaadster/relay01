@@ -443,13 +443,14 @@ describe("agent DM threads", () => {
 
   it("stops the named thread, or every busy thread of the DM", () => {
     const keys = ["D1:U1", "D1:U1:1.0", "D1:U1:2.0", "D2:U2:3.0"];
-    const busy = (k: string) => k !== "D1:U1";
+    const busy = (k: string) => keys.includes(k) && k !== "D1:U1";
     expect(stopCandidates(keys, "D1:U1", "1.0", busy)).toEqual(["D1:U1:1.0"]);
     expect(stopCandidates(keys, "D1:U1", undefined, busy)).toEqual([
       "D1:U1:1.0",
       "D1:U1:2.0",
     ]);
     expect(stopCandidates(keys, "D9:U9", undefined, busy)).toBeUndefined();
+    expect(stopCandidates(keys, "D1:U1", "9.0", busy, true)).toEqual([]);
   });
 
   it("attaches only recent or pending thread sessions at startup", () => {
