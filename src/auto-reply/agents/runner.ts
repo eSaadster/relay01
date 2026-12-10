@@ -15,6 +15,7 @@ import type {
   AgentRunStatus,
   ChainStep,
   PendingQuestion,
+  RunToolStep,
 } from "./types.js";
 
 /**
@@ -53,6 +54,7 @@ export interface RunOptions {
   mcpConfigPath?: string;
   /** Called when the run asks the user a question via the ask_user tool */
   onQuestion?: (run: AgentRun, question: PendingQuestion) => Promise<void>;
+  onStep?: (run: AgentRun, step: RunToolStep) => void;
 }
 
 function toTerminalEventType(status: AgentRunStatus): "completed" | "failed" | "timeout" | "stopped" {
@@ -160,6 +162,8 @@ async function runRpcPrompt(options: {
   onQuestion?: (run: AgentRun, question: PendingQuestion) => Promise<void>;
   /** Append a "started" event with the child PID (single runs) */
   emitStarted?: boolean;
+  onStep?: (run: AgentRun, step: RunToolStep) => void;
+  stage?: string;
 }): Promise<RpcPromptResult> {
   const { run, session, prompt, model, timeoutMs, onQuestion } = options;
 
@@ -250,6 +254,21 @@ async function runRpcPrompt(options: {
             return;
           }
 
+          if (
+            options.onStep &&
+            (type === "tool_execution_start" || type === "tool_execution_end")
+          ) {
+            options.onStep(run, {
+              id: String(event.toolCallId ?? ""),
+              tool: String(event.toolName ?? "tool"),
+              phase: type === "tool_execution_start" ? "start" : "end",
+              isError: event.isError === true,
+              args: event.args,
+              stage: options.stage,
+            });
+            return;
+          }
+
           if (type === "agent_settled" && !settledSeen) {
             settledSeen = true;
             resultText = await child.getLastAssistantText();
@@ -306,6 +325,7 @@ export async function executeRun(options: RunOptions): Promise<AgentRun> {
     onStatusChange,
     mcpConfigPath,
     onQuestion,
+    onStep,
   } = options;
 
   // Write .pi/mcp.json if definition has MCP config
@@ -325,6 +345,7 @@ export async function executeRun(options: RunOptions): Promise<AgentRun> {
     model,
     timeoutMs,
     onQuestion,
+    onStep,
     emitStarted: true,
   });
 
@@ -402,6 +423,7 @@ export interface ChainRunOptions {
   onStatusChange: (run: AgentRun) => Promise<void>;
   /** Called when a step asks the user a question via the ask_user tool */
   onQuestion?: (run: AgentRun, question: PendingQuestion) => Promise<void>;
+  onStep?: (run: AgentRun, step: RunToolStep) => void;
 }
 
 /**
@@ -469,6 +491,8 @@ export async function executeChainRun(
       model,
       timeoutMs: perStepTimeout,
       onQuestion: options.onQuestion,
+      onStep: options.onStep,
+      stage: `step ${i + 1}/${steps.length}: ${step.name}`,
     });
 
     run.pid = undefined;

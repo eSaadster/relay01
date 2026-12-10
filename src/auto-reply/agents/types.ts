@@ -229,6 +229,18 @@ export interface AgentRunManagerConfig {
     run: AgentRun,
     question: PendingQuestion,
   ) => Promise<void>;
+
+  /** Optional live view of a run's tool steps */
+  onRunStep?: (session: string, run: AgentRun, step: RunToolStep) => void;
+}
+
+export interface RunToolStep {
+  id: string;
+  tool: string;
+  phase: "start" | "end";
+  isError?: boolean;
+  args?: unknown;
+  stage?: string;
 }
 
 /**

@@ -36,6 +36,7 @@ import type {
   AgentRunManagerConfig,
   ChainStep,
   PendingQuestion,
+  RunToolStep,
 } from "./types.js";
 
 /**
@@ -262,6 +263,7 @@ export class AgentRunManager {
       timeoutMs,
       onStatusChange,
       onQuestion,
+      onStep: this.makeStepHandler(session),
     }).catch(handleError);
 
     return run;
@@ -325,6 +327,7 @@ export class AgentRunManager {
       model: definition.config.model ?? this.config.defaultModel,
       timeoutMs,
       onQuestion: this.makeQuestionHandler(session),
+      onStep: this.makeStepHandler(session),
       onStatusChange: async (updatedRun) => {
         this.stopOrphanMonitor(runId);
         this.activeRuns.delete(runId);
@@ -353,6 +356,20 @@ export class AgentRunManager {
    * Build the per-run question handler: surfaces ask_user questions in chat
    * via onRunQuestion, falling back to a plain notification.
    */
+  private makeStepHandler(
+    session: string,
+  ): ((run: AgentRun, step: RunToolStep) => void) | undefined {
+    const onRunStep = this.config.onRunStep;
+    if (!onRunStep) return undefined;
+    return (run, step) => {
+      try {
+        onRunStep(session, run, step);
+      } catch (err) {
+        logVerbose(`[agents/manager] onRunStep failed for ${run.id}: ${err}`);
+      }
+    };
+  }
+
   private makeQuestionHandler(
     session: string,
   ): (run: AgentRun, question: PendingQuestion) => Promise<void> {

@@ -5,7 +5,7 @@ import * as log from "./log.js";
 import { MomBot, type SlackContext, type FeedbackEvent, type BlockActionEvent, type SlashCommandEvent, type SlashRespond } from "./slack.js";
 import { getApprovalManager, threadOf } from "../auto-reply/approvals.js";
 import { formatAttachmentsPrompt } from "./attachments-prompt.js";
-import { createCanvasCallbacks, createGetApiKey, getPiAgentManager, PiAgentManager, type PiAgentConfig, type ToolActivity } from "../auto-reply/pi-agent.js";
+import { createCanvasCallbacks, createGetApiKey, formatToolName, getPiAgentManager, PiAgentManager, type PiAgentConfig, type ToolActivity } from "../auto-reply/pi-agent.js";
 import { type Step, renderStepChecklist } from "./checklist.js";
 import { initializeSkills } from "../auto-reply/skills/index.js";
 import { getClickScheduler } from "../auto-reply/clicks/index.js";
@@ -28,6 +28,7 @@ import { defaultStateDir } from "../auto-reply/durable.js";
 import { callSummarizerWithAgent } from "../auto-reply/pi-agent-summarizer.js";
 import type { AgentEvent } from "./agent-events.js";
 import { AgentHome, buildSuggestedPrompts, parsePrompts, WELCOME_TEXT } from "./agent-home.js";
+import { childToolLabel, RunProgress, type RunOutcome } from "./run-progress.js";
 import { discoverSessionClicks } from "../auto-reply/clicks/discovery.js";
 import { SLACK_BASE_PATH } from "../auto-reply/pi-agent-tools.js";
 import { readFile } from "fs/promises";
@@ -98,6 +99,18 @@ const proactivePosted = agentHome && agentSessions
 			if (channel.startsWith("D")) await agentSessions.named(channel, ts, title);
 		}
 	: undefined;
+const runProgress = agentHome
+	? new RunProgress({
+			post: async (channel, threadTs, text) =>
+				(await bot.getWebClient().chat.postMessage({ channel, thread_ts: threadTs, text })).ts as string | undefined,
+			update: async (channel, ts, text) => {
+				await bot.getWebClient().chat.update({ channel, ts, text });
+			},
+			label: (tool) => childToolLabel(tool, formatToolName),
+			warn: (message) => log.logWarning(message),
+		})
+	: undefined;
+const RUN_OUTCOMES = new Set<string>(["completed", "failed", "timeout", "stopped"]);
 const onApprovalWait = agentHome
 	? (channel: string, threadTs: string, waiting: boolean) => bot.waitInThread(channel, threadTs, waiting)
 	: undefined;
@@ -626,6 +639,7 @@ const bot = new MomBot(
 		run: import("../auto-reply/agents/types.js").AgentRun,
 		outputTail: string,
 	) => {
+		await runProgress?.finish(run.id, (RUN_OUTCOMES.has(run.status) ? run.status : "failed") as RunOutcome);
 		const internalNote =
 			`[Automated notification — not a user message]\n` +
 			`Background agent run ${run.id} finished with status: ${run.status}.` +
@@ -691,6 +705,10 @@ const bot = new MomBot(
 		sendNotification: agentSendNotification,
 		onRunComplete: agentRunComplete,
 		onRunQuestion: agentRunQuestion,
+		onRunStep: (_session, run, step) => {
+			const thread = threadOf(run.origin);
+			if (thread && runProgress) runProgress.step({ id: run.id, channel: thread.channel, threadTs: thread.threadTs }, step);
+		},
 	});
 	// Resume any runs that were active before restart
 	await getAgentManager().resumeActiveRuns();

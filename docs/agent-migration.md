@@ -268,7 +268,8 @@ Exit: Stop works from the UI during a tool call; `pm2 restart` mid-turn leaves t
 - Background runs record the conversation key they were started from (`AgentRun.origin`). Completion and question notes go back to that session thread when it still exists, instead of the folder's base session.
 - `send_message` (`notify`) from a DM thread session posts in that thread.
 - Approvals: the gate passes the session key. In a DM thread session the card is posted in the thread, and the live turn is suspended: its stream stops with `suspended` and open tasks carry over to a new stream when it resumes. After approve/deny the status goes back to `processing`. Channel approvals are unchanged.
-- Not done: a `plan` view of child steps for background runs, and `/relay new`. Both are optional.
+- Live run progress (added after Phase 7): the runner forwards each child `tool_execution_start`/`tool_execution_end` through `AgentRunManager` `onRunStep`. For runs started from a DM session thread, `src/slack/run-progress.ts` keeps one checklist message in that thread: it posts once, then updates it at most every 2 seconds. It shows the last 12 steps, labels child tools (the leading comment of an `execute` cell becomes the step label), shows the current stage of a chain run, and marks the final outcome when the run ends. This uses a normal `chat.update` message rather than a stream, because runs can outlast Slack's roughly 10-minute stream window.
+- Not done: `/relay new` (optional).
 
 ## Phase 8: Tasks tab (spike → build)
 
