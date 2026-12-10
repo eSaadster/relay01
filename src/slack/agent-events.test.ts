@@ -51,9 +51,12 @@ describe("parseAgentEvent", () => {
     });
   });
 
-  it("ignores home opens outside the messages tab and incomplete payloads", () => {
+  it("splits home opens by tab and ignores incomplete payloads", () => {
     expect(
       parseAgentEvent({ type: "app_home_opened", user: "U1", tab: "home" }),
+    ).toEqual({ kind: "home_tab", user: "U1", channel: undefined });
+    expect(
+      parseAgentEvent({ type: "app_home_opened", user: "U1", tab: "about" }),
     ).toBeUndefined();
     expect(
       parseAgentEvent({ type: "agent_session_stopped", channel: "D1" }),

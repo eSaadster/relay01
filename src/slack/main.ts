@@ -32,6 +32,9 @@ import { childToolLabel, RunProgress, type RunOutcome } from "./run-progress.js"
 import { discoverSessionClicks } from "../auto-reply/clicks/discovery.js";
 import { SLACK_BASE_PATH } from "../auto-reply/pi-agent-tools.js";
 import { readFile } from "fs/promises";
+import { SlackTasks, TASKS_FILE, taskTitle } from "./slack-tasks.js";
+import { HOME_RUN, homeTabView, readRunValue } from "./home-tab.js";
+import { sessionAutomations } from "../console/model.js";
 
 const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN || process.env.MOM_SLACK_APP_TOKEN;
 const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN || process.env.MOM_SLACK_BOT_TOKEN;
@@ -110,6 +113,7 @@ const runProgress = agentHome
 			warn: (message) => log.logWarning(message),
 		})
 	: undefined;
+const slackTasks = new SlackTasks((session) => join(SLACK_BASE_PATH, session, TASKS_FILE));
 const RUN_OUTCOMES = new Set<string>(["completed", "failed", "timeout", "stopped"]);
 const onApprovalWait = agentHome
 	? (channel: string, threadTs: string, waiting: boolean) => bot.waitInThread(channel, threadTs, waiting)
@@ -123,6 +127,35 @@ async function onAgentEvent(e: AgentEvent): Promise<void> {
 	if (e.kind === "session_stopped") await onSessionStopped(e.channel, e.user, e.threadTs);
 	else if (e.kind === "title_changed") agentSessions?.userRenamed(e.channel, e.threadTs, e.title);
 	else if (e.kind === "home_opened" && e.channel) await onHomeOpened(e.user, e.channel);
+	else if (e.kind === "home_tab") await publishHome(e.user, e.channel);
+}
+
+async function publishHome(user: string, channel = "D"): Promise<void> {
+	const session = await bot.sessionNameFor(channel, user);
+	const view = homeTabView(sessionAutomations(session).rows);
+	await bot
+		.getWebClient()
+		.views.publish({ user_id: user, view: view as never })
+		.catch((err) => log.logWarning("Home tab publish failed", String(err)));
+}
+
+async function onHomeRun(user: string, value: string | undefined): Promise<void> {
+	const run = readRunValue(value);
+	if (!run || run.session !== (await bot.sessionNameFor("D", user))) return;
+	console.log(`[home] run ${run.kind} ${run.session}/${run.id} by ${user}`);
+	const started =
+		run.kind === "click"
+			? getClickScheduler().triggerClick(run.session, run.id)
+			: getEventsWatcher().triggerEvent(run.session, run.id);
+	await started.catch((err) => log.logWarning("Home run failed", String(err)));
+	await publishHome(user);
+}
+
+async function onTaskRun(e: { channel: string; user: string; ts: string; workflowId: string; text: string }): Promise<void> {
+	const session = await bot.sessionNameFor(e.channel, e.user);
+	console.log(`[tasks] Slack task ${e.workflowId} ran for ${session}`);
+	await slackTasks.ran(session, { workflowId: e.workflowId, prompt: e.text, channel: e.channel, ts: e.ts });
+	if (agentSessions) await agentSessions.named(e.channel, e.ts, taskTitle(e.text));
 }
 
 async function promptsFor(sessionName: string) {
@@ -524,6 +557,7 @@ const bot = new MomBot(
 		workingDir,
 		onFeedback,
 		onBlockAction: async (e: BlockActionEvent) => {
+			if (e.actionId === HOME_RUN) return onHomeRun(e.userId, e.value);
 			await handleCardAction(e, {
 				approve: (id, user) => getApprovalManager().handleAction(id, user),
 				cardMetadata: (ev) => bot.cardMetadata(ev),
@@ -535,6 +569,7 @@ const bot = new MomBot(
 		},
 		onSlashCommand: handleSlashCommand,
 		onAgentEvent,
+		onTaskRun,
 		agentMode,
 		agentSessions,
 		durable,
@@ -616,6 +651,7 @@ const bot = new MomBot(
 			planAttachments: (folder, files, ts) => bot.store.planAttachments(folder, files, ts),
 			approvalPending: (folder) => getApprovalManager().hasPendingForSession(folder),
 			onDelivered: async (channel, threadTs) => {
+				if (threadTs) await slackTasks.finished(channel, threadTs, "Replied").catch(() => {});
 				if (threadTs && agentSessions?.get(channel, threadTs)) await agentSessions.release([`${channel}:${threadTs}`]);
 			},
 			timeoutMs: piTimeoutMs,

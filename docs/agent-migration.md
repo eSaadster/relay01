@@ -273,6 +273,24 @@ Exit: Stop works from the UI during a tool call; `pm2 restart` mid-turn leaves t
 
 ## Phase 8: Tasks tab (spike → build)
 
+**Status (2026-12-10): built; live check pending.**
+
+What Slack allows (changelog 2026-11-18, observations in sweatco/archie-hq#516):
+- There is no app API for the Tasks tab. Apps can't create, list, edit or pause tasks. Slack keeps the schedule.
+- Creating or deleting a task sends the app nothing.
+- Each scheduled run arrives as a normal top-level `message.im` from the user, with a `workflow_id` and no `client_msg_id`.
+- "Run now" in the Tasks tab looks exactly like a typed DM.
+
+So relay's clicks and events **can't** appear in the Tasks tab. What we built:
+- **Slack task runs** (`src/slack/slack-tasks.ts`):
+  - a DM with `workflow_id` is recorded in `<session>/slack-tasks.json`, keyed by `workflow_id`, with prompt, run count, last run and last result;
+  - the thread is titled `🗓️ <prompt>`;
+  - the agent is told that the user may not be watching, so it should do the task without asking questions;
+  - `onDelivered` marks the result `Replied`.
+- **Dashboard:** `sessionAutomations()` in `src/console/model.ts` now returns clicks, events and Slack tasks for one session. The Automations page tags Slack tasks and doesn't offer Run now for them.
+- **Home tab** (`src/slack/home-tab.ts`): `app_home_opened` with `tab=home` publishes the same rows. Relay schedules get a Run now button, which runs only the clicker's own session. Slack tasks come from the record above. This needs `home_tab_enabled: true` (manifests updated).
+- **Open:** is `workflow_id` stable across runs of one task? If not, each run shows as its own row; then key on the prompt instead.
+
 1. Using the Phase 0 findings, decide whether clicks (scheduled polling) and cron events can be shown or created in Slack's Tasks tab.
 2. If there's an API: map `clicks.json` / event schedules to Tasks in both directions, and keep `clicks.json` as the source of truth.
 3. If there's no API: show schedules in App Home or in suggested prompts ("Show my scheduled checks"), and come back to this later.

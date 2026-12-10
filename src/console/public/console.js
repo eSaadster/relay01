@@ -330,7 +330,7 @@ function automations(params) {
     .map((row) => {
       const key = `${row.kind}:${row.session}:${row.id}`;
       return `<tr class="clickable ${open === key ? "is-open" : ""}" data-action="open-automation" data-kind="${esc(row.kind)}" data-session="${esc(row.session)}" data-id="${esc(row.id)}">
-        <td>${esc(row.name)} <span class="tag">${row.kind === "click" ? "Click" : "Event"}</span></td>
+        <td>${esc(row.name)} <span class="tag">${row.kind === "click" ? "Click" : row.kind === "task" ? "Slack task" : "Event"}</span></td>
         <td>${esc(row.schedule)}${row.timezone ? `<div class="muted">${esc(row.timezone)}</div>` : ""}</td>
         <td>${num(row.runs)}</td>
         <td>${when(row.lastRunMs)}</td>
@@ -340,7 +340,7 @@ function automations(params) {
       </tr>`;
     })
     .join("");
-  return `<header class="head"><h1>Automations</h1><p class="lede">Clicks and event files. Run now calls the bot on port 3456.</p></header>
+  return `<header class="head"><h1>Automations</h1><p class="lede">Clicks, event files and tasks from Slack's Tasks tab. Run now calls the bot on port 3456. Slack tasks run on Slack's schedule, so they can only be run or changed in Slack.</p></header>
     <form class="toolbar" id="auto-filter">
       <input name="q" placeholder="Search tasks" value="${esc(params.get("q") || "")}">
       <select name="owner"><option value="">All owners</option>${owners.map((item) => `<option ${item === params.get("owner") ? "selected" : ""}>${esc(item)}</option>`).join("")}</select>
@@ -361,7 +361,7 @@ function openAutomation(kind, session, id) {
   drawer.innerHTML = `<div class="drawer-top"><button type="button" data-action="close" aria-label="Close">×</button><span></span></div>
     <h2>${esc(row.name)}</h2>
     <p class="muted">${esc(row.session)}</p>
-    <p><button class="btn" type="button" data-action="run" data-kind="${esc(row.kind)}" data-session="${esc(row.session)}" data-id="${esc(row.id)}">Run now</button></p>
+    ${row.kind === "task" ? `<p class="muted">Runs on Slack's schedule. Edit or run it from relay's Tasks tab in Slack.</p>` : `<p><button class="btn" type="button" data-action="run" data-kind="${esc(row.kind)}" data-session="${esc(row.session)}" data-id="${esc(row.id)}">Run now</button></p>`}
     <div class="toast" id="run-toast"></div>
     <dl class="kv">
       <dt>Status</dt><dd>${esc(row.status)}</dd>

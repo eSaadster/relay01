@@ -26,6 +26,7 @@ export type AgentEvent =
       channel?: string;
       entities: ContextEntity[];
     }
+  | { kind: "home_tab"; user: string; channel?: string }
   | {
       kind: "context_changed";
       user: string;
@@ -88,7 +89,9 @@ export function parseAgentEvent(raw: unknown): AgentEvent | undefined {
       };
     }
     case "app_home_opened":
-      if (e.tab !== "messages" || !user) return undefined;
+      if (!user) return undefined;
+      if (e.tab === "home") return { kind: "home_tab", user, channel };
+      if (e.tab !== "messages") return undefined;
       return { kind: "home_opened", user, channel, entities: entitiesOf(e) };
     case "app_context_changed":
       if (!user) return undefined;

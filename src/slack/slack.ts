@@ -7,6 +7,7 @@ import { type AgentTurnHandle, createAgentContext } from "./agent-context.js";
 import type { AgentSessions } from "./agent-sessions.js";
 import { AGENT_EVENT_TYPES, type AgentEvent, entitiesOf, parseAgentEvent } from "./agent-events.js";
 import { type ConversationInfo, formatContextPrompt, normalizeEntities, ViewContexts, CONTEXT_MESSAGES } from "./view-context.js";
+import { taskRunText } from "./slack-tasks.js";
 import { FEEDBACK_ACTION, FEEDBACK_MODAL, feedbackBlock, feedbackModal, readFeedbackSubmission } from "./agent-home.js";
 import { type AgentMode, usesAgentSurface } from "./agent-mode.js";
 import * as log from "./log.js";
@@ -115,6 +116,7 @@ export type BlockActionEvent = {
 };
 export type OnBlockAction = (e: BlockActionEvent) => Promise<void>;
 export type OnAgentEvent = (e: AgentEvent) => Promise<void>;
+export type OnTaskRun = (e: { channel: string; user: string; ts: string; workflowId: string; text: string }) => Promise<void>;
 
 export interface MomBotConfig {
 	appToken: string;
@@ -124,6 +126,7 @@ export interface MomBotConfig {
 	onBlockAction?: OnBlockAction;
 	onSlashCommand?: OnSlashCommand;
 	onAgentEvent?: OnAgentEvent;
+	onTaskRun?: OnTaskRun;
 	agentMode?: AgentMode;
 	agentSessions?: AgentSessions;
 	durable?: DurableIntake;
@@ -169,6 +172,7 @@ export class MomBot {
 	private onBlockAction?: OnBlockAction;
 	private onSlashCommand?: OnSlashCommand;
 	private onAgentEvent?: OnAgentEvent;
+	private onTaskRun?: OnTaskRun;
 	private agentMode: AgentMode;
 	private agentSessions?: AgentSessions;
 	private durable?: DurableIntake;
@@ -182,6 +186,7 @@ export class MomBot {
 		this.onBlockAction = config.onBlockAction;
 		this.onSlashCommand = config.onSlashCommand;
 		this.onAgentEvent = config.onAgentEvent;
+		this.onTaskRun = config.onTaskRun;
 		this.agentMode = config.agentMode ?? "off";
 		this.agentSessions = config.agentSessions;
 		this.socketClient = new SocketModeClient({ appToken: config.appToken });
@@ -479,6 +484,7 @@ export class MomBot {
 				bot_id?: string;
 				files?: Array<{ name: string; url_private_download?: string; url_private?: string }>;
 				app_context?: unknown;
+				workflow_id?: string;
 			};
 
 			// Ignore bot messages
@@ -493,6 +499,16 @@ export class MomBot {
 			if (slackEvent.user === this.botUserId) return;
 			// Ignore if no text AND no files
 			if (!slackEvent.text && (!slackEvent.files || slackEvent.files.length === 0)) return;
+			if (slackEvent.workflow_id && slackEvent.channel_type === "im" && slackEvent.text) {
+				await this.onTaskRun?.({
+					channel: slackEvent.channel,
+					user: slackEvent.user,
+					ts: slackEvent.ts,
+					workflowId: slackEvent.workflow_id,
+					text: slackEvent.text,
+				}).catch((error) => log.logWarning("Task run hook failed", String(error)));
+				slackEvent.text = taskRunText(slackEvent.text);
+			}
 
 			let ticket: DurableTicket | undefined;
 			if (this.durable) {

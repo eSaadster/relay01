@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseTaskFile, TASKS_FILE } from "../slack/slack-tasks.js";
 
 const DAY = 86_400_000;
 const HOME = os.homedir();
@@ -60,7 +61,7 @@ export interface SeriesPoint {
 }
 
 export interface AutomationRow {
-  kind: "click" | "event";
+  kind: "click" | "event" | "task";
   id: string;
   name: string;
   session: string;
@@ -596,6 +597,156 @@ async function loadTools(
   return { tools, models };
 }
 
+function slackTasks(dir: string): AutomationRow[] {
+  const file = parseTaskFile(readJson(path.join(dir, TASKS_FILE)));
+  const owner = path.basename(dir);
+  return Object.values(file.tasks).map((task) => ({
+    kind: "task",
+    id: task.workflowId,
+    name: task.prompt.split("\n")[0].slice(0, 80) || task.workflowId,
+    session: owner,
+    schedule: "Set in Slack's Tasks tab",
+    timezone: null,
+    runs: task.runs,
+    lastRunMs: task.lastRunMs,
+    lastResult: task.lastResult,
+    owner,
+    status: task.lastResult === "Error" ? "Error" : "On",
+    enabled: true,
+    model: null,
+    instructions: task.prompt,
+    hasReport: false,
+  }));
+}
+
+export function sessionAutomations(name: string): {
+  rows: AutomationRow[];
+  attention: Attention[];
+  clicks: number;
+  enabled: boolean;
+} {
+  const dir = path.join(SLACK, name);
+  const automations: AutomationRow[] = [];
+  const attention: Attention[] = [];
+  const clicksFile = path.join(dir, "clicks.json");
+  const clicksParsed = record(readJson(clicksFile));
+  const states = clickStates(dir);
+  const clicks = Array.isArray(clicksParsed?.clicks) ? clicksParsed.clicks : [];
+  let sessionClicks = 0;
+  let sessionEnabled = false;
+
+  for (const raw of clicks) {
+    const click = record(raw);
+    if (!click) continue;
+    const id = str(click.id);
+    if (!id) continue;
+    sessionClicks += 1;
+    const enabled = click.enabled !== false;
+    if (enabled) sessionEnabled = true;
+    const state = states.get(id);
+    const failed =
+      (state?.consecutiveFailures ?? 0) > 0 || state?.lastResult === "ERROR";
+    const status: AutomationRow["status"] = !enabled
+      ? "Off"
+      : failed
+        ? "Error"
+        : "On";
+    const minutes = num(click.intervalMinutes);
+    const cron = str(click.cron);
+    automations.push({
+      kind: "click",
+      id,
+      name: str(click.name) ?? id,
+      session: name,
+      schedule:
+        cron ?? (minutes != null ? intervalLabel(minutes) : "Unscheduled"),
+      timezone: str(click.timezone),
+      runs: state?.lastRunTime ? 1 : 0,
+      lastRunMs: state?.lastRunTime ?? null,
+      lastResult: state?.lastResult ?? null,
+      owner: name,
+      status,
+      enabled,
+      model: str(click.model),
+      instructions: str(click.instructions) ?? "",
+      hasReport: fs.existsSync(
+        path.join(dir, "scratchpad", "clicks", `${id}.md`),
+      ),
+    });
+    if (failed) {
+      attention.push({
+        session: name,
+        reason: `${str(click.name) ?? id} last result ${state?.lastResult ?? "ERROR"}`,
+        target: id,
+      });
+    }
+  }
+
+  const eventsDir = path.join(dir, "events");
+  if (fs.existsSync(eventsDir)) {
+    for (const file of fs.readdirSync(eventsDir)) {
+      if (!file.endsWith(".json")) continue;
+      const full = path.join(eventsDir, file);
+      const text = readText(full);
+      let parsed: Record<string, unknown> | null = null;
+      if (text) {
+        try {
+          parsed = record(JSON.parse(text) as unknown);
+        } catch {
+          parsed = null;
+        }
+      }
+      if (!parsed || !str(parsed.type)) {
+        attention.push({
+          session: name,
+          reason: `${file} does not parse`,
+          target: file,
+        });
+        continue;
+      }
+      const type = str(parsed.type);
+      const cron = str(parsed.cron);
+      const when = str(parsed.datetime);
+      let schedule = "Immediate";
+      let status: AutomationRow["status"] = "On";
+      if (type === "periodic") schedule = cron ?? "Periodic";
+      if (type === "one-shot") {
+        schedule = when ? `One-time ${when}` : "One-time";
+        status = "Scheduled";
+      }
+      if (type === "immediate") status = "Scheduled";
+      automations.push({
+        kind: "event",
+        id: file,
+        name: file.replace(/\.json$/, ""),
+        session: name,
+        schedule,
+        timezone: str(parsed.timezone),
+        runs: 0,
+        lastRunMs: null,
+        lastResult: null,
+        owner: name,
+        status,
+        enabled: type === "periodic",
+        model: null,
+        instructions: str(parsed.text) ?? "",
+        hasReport: false,
+      });
+    }
+  }
+
+  for (const task of slackTasks(dir)) {
+    automations.push(task);
+    sessionEnabled = true;
+  }
+  return {
+    rows: automations,
+    attention,
+    clicks: sessionClicks,
+    enabled: sessionEnabled,
+  };
+}
+
 export async function buildModel(): Promise<ConsoleData> {
   const names = sessionNames();
   const identities = new Map<string, string>();
@@ -671,115 +822,11 @@ export async function buildModel(): Promise<ConsoleData> {
 
   for (const name of names) {
     const dir = path.join(SLACK, name);
-    const clicksFile = path.join(dir, "clicks.json");
-    const clicksParsed = record(readJson(clicksFile));
-    const states = clickStates(dir);
-    const clicks = Array.isArray(clicksParsed?.clicks)
-      ? clicksParsed.clicks
-      : [];
-    let sessionClicks = 0;
-    let sessionEnabled = false;
-
-    for (const raw of clicks) {
-      const click = record(raw);
-      if (!click) continue;
-      const id = str(click.id);
-      if (!id) continue;
-      sessionClicks += 1;
-      const enabled = click.enabled !== false;
-      if (enabled) sessionEnabled = true;
-      const state = states.get(id);
-      const failed =
-        (state?.consecutiveFailures ?? 0) > 0 || state?.lastResult === "ERROR";
-      const status: AutomationRow["status"] = !enabled
-        ? "Off"
-        : failed
-          ? "Error"
-          : "On";
-      const minutes = num(click.intervalMinutes);
-      const cron = str(click.cron);
-      automations.push({
-        kind: "click",
-        id,
-        name: str(click.name) ?? id,
-        session: name,
-        schedule:
-          cron ?? (minutes != null ? intervalLabel(minutes) : "Unscheduled"),
-        timezone: str(click.timezone),
-        runs: state?.lastRunTime ? 1 : 0,
-        lastRunMs: state?.lastRunTime ?? null,
-        lastResult: state?.lastResult ?? null,
-        owner: name,
-        status,
-        enabled,
-        model: str(click.model),
-        instructions: str(click.instructions) ?? "",
-        hasReport: fs.existsSync(
-          path.join(dir, "scratchpad", "clicks", `${id}.md`),
-        ),
-      });
-      if (failed) {
-        attention.push({
-          session: name,
-          reason: `${str(click.name) ?? id} last result ${state?.lastResult ?? "ERROR"}`,
-          target: id,
-        });
-      }
-    }
-    if (sessionEnabled) automationsOn += 1;
-
-    const eventsDir = path.join(dir, "events");
-    if (fs.existsSync(eventsDir)) {
-      for (const file of fs.readdirSync(eventsDir)) {
-        if (!file.endsWith(".json")) continue;
-        const full = path.join(eventsDir, file);
-        const text = readText(full);
-        let parsed: Record<string, unknown> | null = null;
-        if (text) {
-          try {
-            parsed = record(JSON.parse(text) as unknown);
-          } catch {
-            parsed = null;
-          }
-        }
-        if (!parsed || !str(parsed.type)) {
-          attention.push({
-            session: name,
-            reason: `${file} does not parse`,
-            target: file,
-          });
-          continue;
-        }
-        const type = str(parsed.type);
-        const cron = str(parsed.cron);
-        const when = str(parsed.datetime);
-        let schedule = "Immediate";
-        let status: AutomationRow["status"] = "On";
-        if (type === "periodic") schedule = cron ?? "Periodic";
-        if (type === "one-shot") {
-          schedule = when ? `One-time ${when}` : "One-time";
-          status = "Scheduled";
-        }
-        if (type === "immediate") status = "Scheduled";
-        automations.push({
-          kind: "event",
-          id: file,
-          name: file.replace(/\.json$/, ""),
-          session: name,
-          schedule,
-          timezone: str(parsed.timezone),
-          runs: 0,
-          lastRunMs: null,
-          lastResult: null,
-          owner: name,
-          status,
-          enabled: type === "periodic",
-          model: null,
-          instructions: str(parsed.text) ?? "",
-          hasReport: false,
-        });
-      }
-    }
+    const own = sessionAutomations(name);
+    automations.push(...own.rows);
+    attention.push(...own.attention);
+    const sessionClicks = own.clicks;
+    if (own.enabled) automationsOn += 1;
 
     const skills = listSkillDirs(path.join(dir, "skills"));
     for (const skill of skills) {
