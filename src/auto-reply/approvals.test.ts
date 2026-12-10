@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { callDescriptor, matchesRule, requiresApproval, type ApprovalConfig } from "./approvals.js";
+import { callDescriptor, matchesRule, requiresApproval, threadOf, type ApprovalConfig } from "./approvals.js";
 
 describe("callDescriptor", () => {
   it("uses the lowercase tool name for plain tools", () => {
@@ -48,5 +48,14 @@ describe("requiresApproval", () => {
     expect(requiresApproval(config, "mcp:linear:create_issue")).toBe(true);
     expect(requiresApproval(config, "read_file")).toBe(false);
     expect(requiresApproval(config, "mcp:linear:list_issues")).toBe(false);
+  });
+});
+
+describe("threadOf", () => {
+  it("finds the session thread of a DM thread key only", () => {
+    expect(threadOf("D1:U1:12.5")).toEqual({ channel: "D1", threadTs: "12.5" });
+    expect(threadOf("D1:U1")).toBeUndefined();
+    expect(threadOf("C1")).toBeUndefined();
+    expect(threadOf(undefined)).toBeUndefined();
   });
 });

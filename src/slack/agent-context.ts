@@ -25,8 +25,14 @@ export interface AgentContextOptions {
   logBotResponse(text: string, ts: string | undefined): Promise<void>;
   warn(message: string): void;
   finalBlocks?: unknown[];
+  register?(handle: AgentTurnHandle | undefined): void;
   onTurnStart?(prompt: string): Promise<void>;
   onTurnEnd?(prompt: string, answer: string): Promise<void>;
+}
+
+export interface AgentTurnHandle {
+  suspend(): Promise<void>;
+  resume(): Promise<void>;
 }
 
 export function textDelta(
@@ -86,6 +92,7 @@ export function createAgentContext(
   let flushTimer: NodeJS.Timeout | undefined;
   let refresher: NodeJS.Timeout | undefined;
   let rendered = false;
+  let carryTasks = false;
   let answer = "";
   let queue: Promise<void> = Promise.resolve();
   const tasks = new Map<string, StepUpdate>();
@@ -111,7 +118,7 @@ export function createAgentContext(
     return false;
   };
 
-  const setStatus = async (status: "processing" | "active") => {
+  const setStatus = async (status: "processing" | "active" | "suspended") => {
     const res = await opts.api.setStatus(opts.channel, opts.threadTs, status);
     return check(res, `setStatus(${status})`);
   };
@@ -138,6 +145,10 @@ export function createAgentContext(
       const carried = openTaskChunks();
       await stopStream({ sessionStatus: "processing" });
       chunks = [...carried, ...chunks];
+    }
+    if (!streamTs && carryTasks) {
+      carryTasks = false;
+      chunks = [...openTaskChunks(), ...chunks];
     }
     if (!streamTs) {
       const res = await opts.api.startStream({
@@ -185,9 +196,28 @@ export function createAgentContext(
     return text ? enqueue(() => sendText(text)) : queue;
   };
 
+  const handle: AgentTurnHandle = {
+    suspend: async () => {
+      await flushNow();
+      await enqueue(async () => {
+        if (degraded) return;
+        carryTasks = !!streamTs;
+        const ok = streamTs
+          ? await stopStream({ sessionStatus: "suspended" })
+          : await setStatus("suspended");
+        if (!ok) await setStatus("processing");
+      });
+    },
+    resume: () =>
+      enqueue(async () => {
+        if (!degraded) await setStatus("processing");
+      }),
+  };
+
   const begin = async () => {
     if (running) return;
     running = true;
+    opts.register?.(handle);
     refresher = setInterval(() => {
       if (!degraded)
         void enqueue(async () => void (await setStatus("processing")));
@@ -223,6 +253,7 @@ export function createAgentContext(
       else await setStatus("active");
     });
     running = false;
+    opts.register?.(undefined);
     if (!degraded)
       void opts
         .onTurnEnd?.(legacy.message.text, answer)

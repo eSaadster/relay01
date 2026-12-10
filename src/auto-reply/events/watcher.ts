@@ -352,7 +352,7 @@ export class EventsWatcher {
       const message = `${eventMarker} ${event.config.text}`;
 
       const routed = this.config.durable
-        ? await this.config.durable(event.sessionName, message, `${key}:${fireTime}`)
+        ? await this.config.durable(event.sessionName, message, `${key}:${fireTime}`, eventTitle(event.filename))
         : undefined;
       let responseText: string;
       let isSilent: boolean;
@@ -369,7 +369,7 @@ export class EventsWatcher {
 
         // Send to Slack unless silent
         if (!isSilent && responseText.trim()) {
-          await this.sendToSlack(event.sessionName, responseText.replace("[SILENT]", "").trim());
+          await this.sendToSlack(event.sessionName, responseText.replace("[SILENT]", "").trim(), eventTitle(event.filename));
         }
       }
 
@@ -401,7 +401,7 @@ export class EventsWatcher {
   /**
    * Send response to Slack.
    */
-  private async sendToSlack(sessionName: string, text: string): Promise<void> {
+  private async sendToSlack(sessionName: string, text: string, title?: string): Promise<void> {
     if (!this.config) return;
 
     try {
@@ -411,10 +411,11 @@ export class EventsWatcher {
         return;
       }
 
-      await this.config.webClient.chat.postMessage({
+      const posted = await this.config.webClient.chat.postMessage({
         channel: channelId,
         text,
       });
+      if (posted.ts && title) await this.config.onPosted?.(channelId, posted.ts, title).catch(() => {});
     } catch (err) {
       console.error(`[events] Failed to send to Slack:`, err);
     }
@@ -524,4 +525,9 @@ export function resetEventsWatcher(): void {
     watcher.stop();
     watcher = null;
   }
+}
+
+export function eventTitle(filename: string): string {
+  const base = filename.replace(/\.json$/i, "").replace(/[-_]+/g, " ").trim();
+  return base ? base[0].toUpperCase() + base.slice(1) : "Scheduled event";
 }

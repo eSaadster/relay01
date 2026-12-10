@@ -136,4 +136,7 @@ export interface ClickSchedulerConfig {
 
   /** Function to get channel ID for a session DM */
   getSessionChannelId?: (sessionName: string) => Promise<string | undefined>;
+
+  /** Called after an alert is posted, e.g. to title its agent session */
+  onPosted?: (channel: string, ts: string, title: string) => Promise<void>;
 }

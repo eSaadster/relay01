@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { eventTitle } from "../auto-reply/events/watcher.js";
 import { classifyError } from "./agent-api.js";
 import { parseAgentEvent } from "./agent-events.js";
 import { parseAgentMode, usesAgentSurface } from "./agent-mode.js";
+import { threadSeed } from "./durable-slack.js";
 import { replyThreadFor } from "./slack.js";
 
 describe("parseAgentEvent", () => {
@@ -93,5 +95,15 @@ describe("agent mode", () => {
     expect(classifyError("streaming_mode_mismatch")).toBe("capability");
     expect(classifyError("ratelimited")).toBe("transient");
     expect(classifyError("msg_too_long")).toBe("other");
+  });
+});
+
+describe("proactive helpers", () => {
+  it("titles events from their file name and seeds threads from relay's root", () => {
+    expect(eventTitle("daily-revenue_check.json")).toBe("Daily revenue check");
+    expect(threadSeed(undefined)).toBe("");
+    expect(threadSeed(" Revenue fell 8% ")).toContain(
+      "The user is replying to it:\nRevenue fell 8%",
+    );
   });
 });

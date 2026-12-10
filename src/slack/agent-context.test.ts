@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentApi } from "./agent-api.js";
 import {
+  type AgentTurnHandle,
   createAgentContext,
   finalRemainder,
   MAX_STREAM_CHARS,
@@ -153,6 +154,34 @@ describe("createAgentContext", () => {
       "stop",
       { blocks: [block], sessionStatus: "active" },
     ]);
+  });
+
+  it("suspends for an approval and resumes in a new message", async () => {
+    const { api, calls } = fakeApi();
+    let handle: AgentTurnHandle | undefined;
+    const ctx = createAgentContext(fakeLegacy(), {
+      ...options(api),
+      register: (h) => {
+        handle = h;
+      },
+    });
+    await ctx.setWorking(true);
+    await ctx.step?.({ id: "a", title: "Bash", status: "in_progress" });
+    await handle?.suspend();
+    await handle?.resume();
+    await ctx.respond("Done.");
+    await ctx.setWorking(false);
+    expect(calls.map((c) => c[0])).toEqual([
+      "status",
+      "start",
+      "stop",
+      "status",
+      "start",
+      "stop",
+    ]);
+    expect(calls[2]).toEqual(["stop", { sessionStatus: "suspended" }]);
+    expect(calls[3]).toEqual(["status", "processing"]);
+    expect(handle).toBeUndefined();
   });
 
   it("falls back to the classic reply when agent APIs are unavailable", async () => {

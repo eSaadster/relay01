@@ -9,6 +9,7 @@ export interface AgentThread {
   title?: string;
   byUser?: boolean;
   refined?: boolean;
+  pendingRename?: boolean;
   lastTurnAt: number;
   processingSince?: number;
 }
@@ -70,8 +71,10 @@ export class AgentSessions {
     const now = Date.now();
     const known = this.threads[key];
     const title = known?.title ?? quickTitle(prompt);
-    this.put(key, { ...known, title, lastTurnAt: now, processingSince: now });
-    if (!known?.title) await this.rename(channel, threadTs, title);
+    const { pendingRename, ...rest } = known ?? {};
+    this.put(key, { ...rest, title, lastTurnAt: now, processingSince: now });
+    if (!known?.title || pendingRename)
+      await this.rename(channel, threadTs, title);
   }
 
   async turnEnded(
@@ -104,6 +107,17 @@ export class AgentSessions {
     } catch (err) {
       this.deps.warn(`Could not title ${key}: ${err}`);
     }
+  }
+
+  async named(channel: string, threadTs: string, title: string) {
+    const clean = quickTitle(title);
+    const res = await this.deps.api()?.rename(channel, threadTs, clean);
+    this.put(`${channel}:${threadTs}`, {
+      title: clean,
+      refined: true,
+      lastTurnAt: Date.now(),
+      ...(res?.ok ? {} : { pendingRename: true }),
+    });
   }
 
   userRenamed(channel: string, threadTs: string, title: string) {

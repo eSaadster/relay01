@@ -29,6 +29,28 @@ function fakeApi() {
 }
 
 describe("AgentSessions", () => {
+  it("names proactive sessions without refining them later", async () => {
+    const api = fakeApi();
+    api.rename.mockResolvedValueOnce({
+      ok: false,
+      error: "not_authorized",
+    } as never);
+    const llm = vi.fn(async () => "Other");
+    const sessions = new AgentSessions(null, {
+      api: () => api as unknown as AgentApi,
+      llm,
+      warn: () => {},
+    });
+    await sessions.named("D1", "3.0", "Daily revenue");
+    await sessions.turnStarted("D1", "3.0", "why is it down?");
+    await sessions.turnEnded("D1", "3.0", "why is it down?", "Because.");
+    expect(api.rename.mock.calls).toEqual([
+      ["D1", "3.0", "Daily revenue"],
+      ["D1", "3.0", "Daily revenue"],
+    ]);
+    expect(llm).not.toHaveBeenCalled();
+  });
+
   it("titles once, refines once, and never overrides a user title", async () => {
     const api = fakeApi();
     const llm = vi.fn(async () => "Colour Chat");

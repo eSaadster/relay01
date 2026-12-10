@@ -80,10 +80,16 @@ export function callDescriptor(toolName: string, params: Record<string, unknown>
   return name;
 }
 
+export function threadOf(origin: string | undefined): { channel: string; threadTs: string } | undefined {
+  const parts = origin?.split(":") ?? [];
+  return parts.length === 3 && parts[0].startsWith("D") ? { channel: parts[0], threadTs: parts[2] } : undefined;
+}
+
 interface PendingApproval {
   resolve: (outcome: ApprovalOutcome) => void;
   sessionName: string;
   channel: string;
+  threadTs?: string;
   ts: string;
   summary: string;
   timer: NodeJS.Timeout;
@@ -92,6 +98,7 @@ interface PendingApproval {
 export interface ApprovalManagerConfig {
   webClient: WebClient;
   getSessionChannelId: (sessionName: string) => Promise<string | undefined>;
+  onWait?: (channel: string, threadTs: string, waiting: boolean) => Promise<void>;
 }
 
 const ACTION_PREFIX = "appr";
@@ -116,6 +123,7 @@ export class ApprovalManager {
    */
   async requestApproval(args: {
     sessionName: string;
+    origin?: string;
     descriptor: string;
     summary: string; // human-readable description of the call (label + args)
     timeoutSeconds: number;
@@ -124,7 +132,8 @@ export class ApprovalManager {
       console.warn("[approvals] Not configured; denying gated call");
       return { approved: false };
     }
-    const channel = await this.config.getSessionChannelId(args.sessionName);
+    const thread = threadOf(args.origin);
+    const channel = thread?.channel ?? (await this.config.getSessionChannelId(args.sessionName));
     if (!channel) {
       console.warn(`[approvals] Cannot resolve channel for ${args.sessionName}; denying gated call`);
       return { approved: false };
@@ -162,8 +171,10 @@ export class ApprovalManager {
       },
     ];
 
+    if (thread) await this.config.onWait?.(thread.channel, thread.threadTs, true).catch(() => {});
     const posted = await this.config.webClient.chat.postMessage({
       channel,
+      ...(thread ? { thread_ts: thread.threadTs } : {}),
       text: `Approval required: ${args.descriptor}`,
       blocks: blocks as any,
     });
@@ -173,7 +184,7 @@ export class ApprovalManager {
       const timer = setTimeout(() => {
         this.finish(id, { approved: false, timedOut: true });
       }, args.timeoutSeconds * 1000);
-      this.pending.set(id, { resolve, sessionName: args.sessionName, channel, ts, summary: args.summary, timer });
+      this.pending.set(id, { resolve, sessionName: args.sessionName, channel, threadTs: thread?.threadTs, ts, summary: args.summary, timer });
     });
   }
 
@@ -225,6 +236,7 @@ export class ApprovalManager {
     } catch (err) {
       console.warn(`[approvals] Failed to update approval message: ${err}`);
     }
+    if (p.threadTs) await this.config?.onWait?.(p.channel, p.threadTs, false).catch(() => {});
     p.resolve(outcome);
   }
 }

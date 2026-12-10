@@ -92,6 +92,12 @@ export function isLocalCommand(text: string): boolean {
   );
 }
 
+export function threadSeed(root: string | undefined): string {
+  const text = root?.trim();
+  if (!text) return "";
+  return `\n\n## Earlier in this thread\nThis thread started with a message you posted on your own (an alert, scheduled check or update). The user is replying to it:\n${text.slice(0, 3000)}`;
+}
+
 export function channelOf(key: string): string {
   return key.split(":")[0];
 }
@@ -141,6 +147,8 @@ export interface DurableSlackDeps {
   setup(key: string, entry: SessionEntry): Promise<DurableSetup>;
   folderOf(event: SlackEventInput, source: "channel" | "dm"): Promise<string>;
   viewContext?(user: string, channel: string): Promise<string>;
+  onProactive?(channel: string, ts: string, title: string): Promise<void>;
+  threadRoot?(channel: string, threadTs: string): Promise<string | undefined>;
   resolveFolder(folder: string): Promise<SlackTarget | undefined>;
   planAttachments(
     folder: string,
@@ -354,8 +362,16 @@ export class DurableSlack implements DurableIntake {
                 return "";
               })
           : "";
+      const root =
+        !known && threadTs && threadTs !== event.ts && deps.threadRoot
+          ? await deps.threadRoot(event.channel, threadTs).catch(() => undefined)
+          : undefined;
       const submission = await runtime.submit({
-        text: text + formatAttachmentsPrompt(attachments) + view,
+        text:
+          text +
+          formatAttachmentsPrompt(attachments) +
+          view +
+          threadSeed(root),
         entry: { kind: MESSAGE_KIND, data: data as unknown as SlackEntryData },
         requestId,
       });
@@ -438,12 +454,21 @@ export class DurableSlack implements DurableIntake {
 
   async note(
     folder: string,
-    input: { kind: string; text: string; requestId: string },
+    input: {
+      kind: string;
+      text: string;
+      requestId: string;
+      title?: string;
+      origin?: string;
+    },
   ): Promise<NoteResult | undefined> {
     const host = this.host;
     const deps = this.deps;
     if (!host || !deps) return undefined;
-    let key = host.keyOfFolder(folder);
+    const originEntry = input.origin
+      ? host.sessions.get(input.origin)
+      : undefined;
+    let key = originEntry ? input.origin : host.keyOfFolder(folder);
     let target: SlackTarget | undefined;
     if (key) {
       const entry = host.sessions.get(key);
@@ -453,6 +478,7 @@ export class DurableSlack implements DurableIntake {
           user: entry.userId,
           isDm: entry.isDm,
           folder: entry.folder,
+          threadTs: entry.threadTs,
         };
     } else {
       if (!this.flags.wants(folder) || isFallbackFolder(folder))
@@ -473,11 +499,16 @@ export class DurableSlack implements DurableIntake {
     if (await host.existing(entry.conversationId, input.requestId))
       return { text: "", silent: false, duplicate: true };
     const channel = channelOf(key);
+    const threadTs = entry.isDm ? entry.threadTs : undefined;
     const submission = await runtime.submit({
       text: input.text,
       entry: {
         kind: input.kind,
-        data: { channel, source: entry.isDm ? "dm" : "channel" },
+        data: defined({
+          channel,
+          threadTs,
+          source: entry.isDm ? "dm" : "channel",
+        }),
       },
       requestId: input.requestId,
     });
@@ -490,7 +521,17 @@ export class DurableSlack implements DurableIntake {
     const body = isEvent ? text.replace("[SILENT]", "").trim() : text;
     let ts: string | undefined;
     if (!silent && body.trim())
-      ts = (await deps.web.chat.postMessage({ channel, text: body })).ts;
+      ts = (
+        await deps.web.chat.postMessage({
+          channel,
+          text: body,
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+        })
+      ).ts;
+    if (ts && !threadTs && input.title)
+      await deps
+        .onProactive?.(channel, ts, input.title)
+        .catch((err) => console.error(`[durable ${key}] title failed: ${err}`));
     await this.markDelivered(runtime, input.requestId, ts);
     return { text, silent };
   }

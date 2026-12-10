@@ -3,7 +3,7 @@
 import { join, resolve } from "path";
 import * as log from "./log.js";
 import { MomBot, type SlackContext, type FeedbackEvent, type BlockActionEvent, type SlashCommandEvent, type SlashRespond } from "./slack.js";
-import { getApprovalManager } from "../auto-reply/approvals.js";
+import { getApprovalManager, threadOf } from "../auto-reply/approvals.js";
 import { formatAttachmentsPrompt } from "./attachments-prompt.js";
 import { createCanvasCallbacks, createGetApiKey, getPiAgentManager, PiAgentManager, type PiAgentConfig, type ToolActivity } from "../auto-reply/pi-agent.js";
 import { type Step, renderStepChecklist } from "./checklist.js";
@@ -93,6 +93,14 @@ const agentSessions: AgentSessions | undefined =
 let agentReady = false;
 const agentHome = usesAgentSurface(agentMode, "dm") ? new AgentHome(join(defaultStateDir(), "agent-home.json")) : undefined;
 if (agentHome) setViewContextProvider((user) => bot.viewContextPrompt(user));
+const proactivePosted = agentHome && agentSessions
+	? async (channel: string, ts: string, title: string) => {
+			if (channel.startsWith("D")) await agentSessions.named(channel, ts, title);
+		}
+	: undefined;
+const onApprovalWait = agentHome
+	? (channel: string, threadTs: string, waiting: boolean) => bot.waitInThread(channel, threadTs, waiting)
+	: undefined;
 console.log(`[agent] Mode: ${agentMode}`);
 
 async function onAgentEvent(e: AgentEvent): Promise<void> {
@@ -568,7 +576,7 @@ const bot = new MomBot(
 	manager = getPiAgentManager(piAgentConfig, 720);
 
 	if (durable) {
-		getApprovalManager().configure({ webClient: bot.getWebClient(), getSessionChannelId });
+		getApprovalManager().configure({ webClient: bot.getWebClient(), getSessionChannelId, onWait: onApprovalWait });
 		await durable.start({
 			web: bot.getWebClient(),
 			getApiKey: createGetApiKey(),
@@ -578,13 +586,19 @@ const bot = new MomBot(
 					userId: entry.userId,
 					model: piAgentConfig.model,
 					thinkingLevel: piAgentConfig.thinkingLevel,
-					notify: (message) => piAgentConfig.notifyFn!(entry.folder, message),
+					notify: async (message) => {
+						const thread = threadOf(key);
+						if (!thread) return piAgentConfig.notifyFn!(entry.folder, message);
+						await bot.getWebClient().chat.postMessage({ channel: thread.channel, thread_ts: thread.threadTs, text: message });
+					},
 					channelId: channelOf(key),
 					canvas: createCanvasCallbacks(bot.getWebClient()),
 					renderKey: key,
 				}),
 			folderOf: (event, source) => bot.sessionFolder(event, source),
 			...(agentHome ? { viewContext: (user: string, channel: string) => bot.viewContextPrompt(user, channel) } : {}),
+			onProactive: proactivePosted,
+			threadRoot: (channel, threadTs) => bot.threadRoot(channel, threadTs),
 			resolveFolder: (folder) => bot.resolveFolder(folder),
 			planAttachments: (folder, files, ts) => bot.store.planAttachments(folder, files, ts),
 			approvalPending: (folder) => getApprovalManager().hasPendingForSession(folder),
@@ -621,7 +635,7 @@ const bot = new MomBot(
 			`${run.id} and the real result. If the run failed, say so honestly.`;
 
 		const routed = durable
-			? await durable.note(session, { kind: NOTE_KIND, text: internalNote, requestId: `${run.id}:done` })
+			? await durable.note(session, { kind: NOTE_KIND, text: internalNote, requestId: `${run.id}:done`, origin: run.origin, title: `Run ${run.id}` })
 			: undefined;
 		if (routed) {
 			if (routed.duplicate) return;
@@ -656,7 +670,7 @@ const bot = new MomBot(
 			`an answer yourself.`;
 
 		const routed = durable
-			? await durable.note(session, { kind: NOTE_KIND, text: internalNote, requestId: `${run.id}:${question.id}` })
+			? await durable.note(session, { kind: NOTE_KIND, text: internalNote, requestId: `${run.id}:${question.id}`, origin: run.origin, title: `Run ${run.id} needs input` })
 			: undefined;
 		if (routed) {
 			if (routed.duplicate) return;
@@ -685,6 +699,7 @@ const bot = new MomBot(
 	getApprovalManager().configure({
 		webClient: bot.getWebClient(),
 		getSessionChannelId,
+		onWait: onApprovalWait,
 	});
 
 	// Initialize click scheduler for proactive polling
@@ -693,6 +708,7 @@ const bot = new MomBot(
 		webClient: bot.getWebClient(),
 		getChannelByName: (name) => bot.getChannelByName(name),
 		getSessionChannelId,
+		onPosted: proactivePosted,
 	});
 
 	// Initialize events watcher for session agent wakeups
@@ -700,10 +716,11 @@ const bot = new MomBot(
 	await eventsWatcher.start({
 		webClient: bot.getWebClient(),
 		getSessionChannelId,
+		onPosted: proactivePosted,
 		...(durable
 			? {
-					durable: (sessionName: string, message: string, requestId: string) =>
-						durable.note(sessionName, { kind: EVENT_KIND, text: message, requestId }),
+					durable: (sessionName: string, message: string, requestId: string, title?: string) =>
+						durable.note(sessionName, { kind: EVENT_KIND, text: message, requestId, title }),
 				}
 			: {}),
 	});

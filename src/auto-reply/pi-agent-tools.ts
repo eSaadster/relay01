@@ -1702,6 +1702,7 @@ function createAgentRunTool(ctx: SessionContext): AgentTool<typeof agentRunSchem
           // Ad-hoc runs work in the session scratchpad, not the relay's cwd
           cwd: ctx.sessionCwd,
           timeout: params.timeout,
+          origin: ctx.renderKey,
         });
         return {
           content: [
@@ -2158,7 +2159,7 @@ intermediate results, and unprompted outreach only.`,
  * an Approve/Deny click in Slack before executing. Reads and unmatched calls
  * pass straight through. Config is re-read per call, so edits apply live.
  */
-function withApprovalGate(tool: AgentTool<any>, sessionName: string): AgentTool<any> {
+function withApprovalGate(tool: AgentTool<any>, sessionName: string, origin?: string): AgentTool<any> {
   const execute = tool.execute;
   return {
     ...tool,
@@ -2176,6 +2177,7 @@ function withApprovalGate(tool: AgentTool<any>, sessionName: string): AgentTool<
       console.log(`[approvals] Gated call ${descriptor} in ${sessionName}, awaiting approval`);
       const outcome = await approvals.getApprovalManager().requestApproval({
         sessionName,
+        origin,
         descriptor,
         summary,
         timeoutSeconds: config!.timeoutSeconds,
@@ -2291,7 +2293,7 @@ export function createTools(
   }
   // Approval gate wraps under the original (pre-rename) tool names so
   // approvals.json rules stay stable regardless of OAuth renames.
-  return renameBlockedToolsForOAuth(tools.map((t) => withApprovalGate(t, sessionName)));
+  return renameBlockedToolsForOAuth(tools.map((t) => withApprovalGate(t, sessionName, options?.renderKey)));
 }
 
 /**

@@ -94,12 +94,14 @@ export async function sendClickAlert(
   logVerbose(`Sending click alert to ${channelId}: ${click.name}`);
 
   try {
-    await config.webClient.chat.postMessage({
+    const posted = await config.webClient.chat.postMessage({
       channel: channelId,
       text: message,
       unfurl_links: false,
       unfurl_media: false,
     });
+    if (posted.ts)
+      await config.onPosted?.(channelId, posted.ts, click.name).catch(() => {});
 
     console.log(
       `[clicks] Alert sent for ${click.id} to ${ctx.alertTarget}`

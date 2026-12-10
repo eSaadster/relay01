@@ -261,6 +261,15 @@ Exit: Stop works from the UI during a tool call; `pm2 restart` mid-turn leaves t
 4. **Sub-agents** (`agents/*`, `agent run …`). A long child run gets its own session thread with a `plan` of child steps. Child completion arrives as an event turn in that thread.
 5. **Slash commands.** No change (ephemeral replies). Optionally add `/relay new` to start a fresh session thread.
 
+**Status (2026-12-10): built, being tested on staging.**
+- Live checks: `suspended` works with `agents.sessions.setStatus` and as `session_status` at `stopStream`, so D4 needs no fallback. `agents.sessions.rename` returns `not_authorized` on a thread the bot started until that thread has had an agent stream; after that it works. A top-level `chat.startStream` (no `thread_ts`) is rejected with `invalid_thread_ts`.
+- Proactive posts (click alerts, event replies, background-run results) stay top-level messages, so each one is its own session (D3). Each passes a title: the click name, the event file name, or `Run <id>`. `AgentSessions.named` tries to rename right away; if Slack refuses, it keeps the title and applies it on the first turn in that thread. Proactive titles are never replaced by the LLM title.
+- Replies in a thread relay started on its own open a new thread session. Intake appends the root message ("Earlier in this thread", `threadSeed`), so the follow-up knows what it's replying to.
+- Background runs record the conversation key they were started from (`AgentRun.origin`). Completion and question notes go back to that session thread when it still exists, instead of the folder's base session.
+- `send_message` (`notify`) from a DM thread session posts in that thread.
+- Approvals: the gate passes the session key. In a DM thread session the card is posted in the thread, and the live turn is suspended: its stream stops with `suspended` and open tasks carry over to a new stream when it resumes. After approve/deny the status goes back to `processing`. Channel approvals are unchanged.
+- Not done: a `plan` view of child steps for background runs, and `/relay new`. Both are optional.
+
 ## Phase 8: Tasks tab (spike → build)
 
 1. Using the Phase 0 findings, decide whether clicks (scheduled polling) and cron events can be shown or created in Slack's Tasks tab.

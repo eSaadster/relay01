@@ -102,5 +102,7 @@ export interface EventsWatcherConfig {
     sessionName: string,
     message: string,
     requestId: string,
+    title?: string,
   ) => Promise<{ text: string; silent: boolean } | undefined>;
+  onPosted?: (channel: string, ts: string, title: string) => Promise<void>;
 }

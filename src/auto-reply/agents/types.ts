@@ -116,6 +116,9 @@ export interface AgentRun {
   /** Slack session that owns this run (e.g., "@username" or "#channel") */
   session: string;
 
+  /** Durable conversation key the run was started from (a session thread in agent mode) */
+  origin?: string;
+
   /** Working directory for the agent */
   cwd: string;
 

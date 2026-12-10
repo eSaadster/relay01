@@ -3,7 +3,7 @@ import { type ConversationsHistoryResponse, WebClient } from "@slack/web-api";
 import { readFileSync } from "fs";
 import { basename } from "path";
 import { AgentApi } from "./agent-api.js";
-import { createAgentContext } from "./agent-context.js";
+import { type AgentTurnHandle, createAgentContext } from "./agent-context.js";
 import type { AgentSessions } from "./agent-sessions.js";
 import { AGENT_EVENT_TYPES, type AgentEvent, entitiesOf, parseAgentEvent } from "./agent-events.js";
 import { type ConversationInfo, formatContextPrompt, normalizeEntities, ViewContexts, CONTEXT_MESSAGES } from "./view-context.js";
@@ -173,6 +173,7 @@ export class MomBot {
 	private agentSessions?: AgentSessions;
 	private durable?: DurableIntake;
 	readonly views = new ViewContexts();
+	private turns = new Map<string, AgentTurnHandle>();
 
 	constructor(handler: MomHandler, config: MomBotConfig) {
 		this.handler = handler;
@@ -772,6 +773,22 @@ export class MomBot {
 		}
 	}
 
+	async waitInThread(channel: string, threadTs: string, waiting: boolean): Promise<void> {
+		const turn = this.turns.get(`${channel}:${threadTs}`);
+		if (turn) return waiting ? turn.suspend() : turn.resume();
+		if (!this.teamId) return;
+		const api = this.agentApi();
+		const res = await api.setStatus(channel, threadTs, waiting ? "suspended" : "processing");
+		if (!res.ok && waiting) await api.setStatus(channel, threadTs, "processing");
+	}
+
+	async threadRoot(channel: string, threadTs: string): Promise<string | undefined> {
+		const res = await this.webClient.conversations.replies({ channel, ts: threadTs, limit: 1 });
+		const root = res.messages?.[0];
+		if (!root || root.ts !== threadTs) return undefined;
+		return root.user === this.botUserId || root.bot_id ? root.text : undefined;
+	}
+
 	async postText(channel: string, text: string): Promise<void> {
 		await this.webClient.chat.postMessage({ channel, text });
 	}
@@ -1087,6 +1104,11 @@ export class MomBot {
 			},
 			warn: (message) => log.logWarning(message),
 			finalBlocks: [feedbackBlock()],
+			register: (handle) => {
+				const key = `${event.channel}:${threadTs}`;
+				if (handle) this.turns.set(key, handle);
+				else this.turns.delete(key);
+			},
 			onTurnStart: async (prompt) => this.agentSessions?.turnStarted(event.channel, threadTs, prompt),
 			onTurnEnd: async (prompt, answer) => this.agentSessions?.turnEnded(event.channel, threadTs, prompt, answer),
 		});

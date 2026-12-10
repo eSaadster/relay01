@@ -150,8 +150,9 @@ export class AgentRunManager {
     cwd?: string;
     /** Per-run timeout override (e.g. "45m", "2h"); falls back to the definition's timeout */
     timeout?: string;
+    origin?: string;
   }): Promise<AgentRun> {
-    const { definitionId, userPrompt, session, cwd, timeout } = options;
+    const { definitionId, userPrompt, session, cwd, timeout, origin } = options;
 
     // Validate an explicit override up front so a bad value fails the start,
     // not the detached execution
@@ -187,6 +188,7 @@ export class AgentRunManager {
         session,
         cwd,
         timeout,
+        origin,
       });
     }
 
@@ -204,6 +206,7 @@ export class AgentRunManager {
       status: "running",
       started: new Date().toISOString(),
       userPrompt,
+      ...(origin ? { origin } : {}),
     };
 
     logVerbose(`[agents/manager] Starting run: ${runId}`);
@@ -273,8 +276,9 @@ export class AgentRunManager {
     session: string;
     cwd?: string;
     timeout?: string;
+    origin?: string;
   }): Promise<AgentRun> {
-    const { definition, userPrompt, session, cwd, timeout } = options;
+    const { definition, userPrompt, session, cwd, timeout, origin } = options;
 
     let steps: ChainStep[];
     try {
@@ -299,6 +303,7 @@ export class AgentRunManager {
       status: "running",
       started: new Date().toISOString(),
       userPrompt,
+      ...(origin ? { origin } : {}),
     };
 
     logVerbose(
