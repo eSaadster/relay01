@@ -27,6 +27,10 @@ import type { AgentApi } from "./agent-api.js";
 import { defaultStateDir } from "../auto-reply/durable.js";
 import { callSummarizerWithAgent } from "../auto-reply/pi-agent-summarizer.js";
 import type { AgentEvent } from "./agent-events.js";
+import { AgentHome, buildSuggestedPrompts, parsePrompts, WELCOME_TEXT } from "./agent-home.js";
+import { discoverSessionClicks } from "../auto-reply/clicks/discovery.js";
+import { SLACK_BASE_PATH } from "../auto-reply/pi-agent-tools.js";
+import { readFile } from "fs/promises";
 
 const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN || process.env.MOM_SLACK_APP_TOKEN;
 const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN || process.env.MOM_SLACK_BOT_TOKEN;
@@ -87,6 +91,7 @@ const agentSessions: AgentSessions | undefined =
 				warn: (message) => log.logWarning(message),
 			});
 let agentReady = false;
+const agentHome = usesAgentSurface(agentMode, "dm") ? new AgentHome(join(defaultStateDir(), "agent-home.json")) : undefined;
 console.log(`[agent] Mode: ${agentMode}`);
 
 async function onAgentEvent(e: AgentEvent): Promise<void> {
@@ -95,6 +100,26 @@ async function onAgentEvent(e: AgentEvent): Promise<void> {
 	console.log(`[agent] ${e.kind} ${where} user=${"user" in e ? (e.user ?? "-") : "-"}${extra}`);
 	if (e.kind === "session_stopped") await onSessionStopped(e.channel, e.user, e.threadTs);
 	else if (e.kind === "title_changed") agentSessions?.userRenamed(e.channel, e.threadTs, e.title);
+	else if (e.kind === "home_opened" && e.channel) await onHomeOpened(e.user, e.channel);
+}
+
+async function promptsFor(sessionName: string) {
+	const custom = await readFile(join(SLACK_BASE_PATH, sessionName, "prompts.json"), "utf8")
+		.then((text) => parsePrompts(JSON.parse(text)))
+		.catch(() => []);
+	const clicks = await discoverSessionClicks(sessionName).catch(() => null);
+	return buildSuggestedPrompts({ custom, clicks: clicks?.config.clicks });
+}
+
+async function onHomeOpened(user: string, channel: string): Promise<void> {
+	const api = agentReady ? bot.agentApi() : undefined;
+	if (!agentHome || !api || !channel.startsWith("D")) return;
+	const due = agentHome.opened(user);
+	if (due.welcome) await bot.postText(channel, WELCOME_TEXT).catch((err) => log.logWarning("Welcome failed", String(err)));
+	if (!due.prompts) return;
+	const prompts = await promptsFor(await bot.sessionNameFor(channel, user));
+	const res = await api.setSuggestedPrompts(channel, prompts, { title: "Try one of these" });
+	if (!res.ok) log.logWarning("Suggested prompts failed", res.error);
 }
 
 const recentStops = new Map<string, number>();
@@ -453,12 +478,12 @@ async function handleSlashCommand(e: SlashCommandEvent, respond: SlashRespond): 
 	}
 }
 
-async function onFeedback({ sessionName, positive, text, wasBot }: FeedbackEvent) {
+async function onFeedback({ sessionName, positive, text, wasBot, detail }: FeedbackEvent) {
 	// Only record feedback for reactions on the bot's own messages. A 👍/👎 on
 	// another user's message says nothing about the bot's responses.
 	if (!wasBot) return;
 	const existing = (await loadScratchpad(sessionName)) ?? { summary: [], critical: [], recentTurns: [] };
-	await saveScratchpad(sessionName, applyFeedbackToScratchpad(existing, positive, text));
+	await saveScratchpad(sessionName, applyFeedbackToScratchpad(existing, positive, text, detail));
 }
 
 const bot = new MomBot(

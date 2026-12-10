@@ -139,6 +139,22 @@ describe("createAgentContext", () => {
     expect(ctx.placeholderTs()).toBe("S1");
   });
 
+  it("attaches final blocks when the reply has an answer", async () => {
+    const { api, calls } = fakeApi();
+    const block = { type: "context_actions", elements: [] };
+    const ctx = createAgentContext(fakeLegacy(), {
+      ...options(api),
+      finalBlocks: [block],
+    });
+    await ctx.setWorking(true);
+    await ctx.respond("Hi.");
+    await ctx.setWorking(false);
+    expect(calls.at(-1)).toEqual([
+      "stop",
+      { blocks: [block], sessionStatus: "active" },
+    ]);
+  });
+
   it("falls back to the classic reply when agent APIs are unavailable", async () => {
     const { api } = fakeApi("missing_scope");
     const legacy = fakeLegacy();

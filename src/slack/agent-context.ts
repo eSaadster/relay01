@@ -24,6 +24,7 @@ export interface AgentContextOptions {
   }): Promise<string | undefined>;
   logBotResponse(text: string, ts: string | undefined): Promise<void>;
   warn(message: string): void;
+  finalBlocks?: unknown[];
   onTurnStart?(prompt: string): Promise<void>;
   onTurnEnd?(prompt: string, answer: string): Promise<void>;
 }
@@ -213,6 +214,10 @@ export function createAgentContext(
       if (streamTs)
         await stopStream({
           chunks: leftover.length ? leftover : undefined,
+          blocks:
+            answer && opts.finalBlocks?.length
+              ? (opts.finalBlocks as never)
+              : undefined,
           sessionStatus: "active",
         });
       else await setStatus("active");

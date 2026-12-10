@@ -6,6 +6,7 @@ import { AgentApi } from "./agent-api.js";
 import { createAgentContext } from "./agent-context.js";
 import type { AgentSessions } from "./agent-sessions.js";
 import { AGENT_EVENT_TYPES, type AgentEvent, parseAgentEvent } from "./agent-events.js";
+import { FEEDBACK_ACTION, FEEDBACK_MODAL, feedbackBlock, feedbackModal, readFeedbackSubmission } from "./agent-home.js";
 import { type AgentMode, usesAgentSurface } from "./agent-mode.js";
 import * as log from "./log.js";
 import { splitSlackText } from "./split-message.js";
@@ -83,7 +84,7 @@ export interface MomHandler {
 	onDirectMessage(ctx: SlackContext): Promise<void>;
 }
 
-export type FeedbackEvent = { sessionName: string; positive: boolean; text: string; wasBot: boolean };
+export type FeedbackEvent = { sessionName: string; positive: boolean; text: string; wasBot: boolean; detail?: string };
 export type OnFeedback = (e: FeedbackEvent) => Promise<void>;
 
 export type SlashCommandEvent = {
@@ -593,11 +594,37 @@ export class MomBot {
 			await ack();
 			const payload = body as {
 				type?: string;
+				trigger_id?: string;
 				user?: { id?: string; username?: string; name?: string };
 				actions?: Array<{ action_id?: string; value?: string; action_ts?: string; text?: { text?: string } }>;
 				channel?: { id?: string };
 				message?: { ts?: string; thread_ts?: string; text?: string; metadata?: unknown };
+				view?: Parameters<typeof readFeedbackSubmission>[0] & { callback_id?: string };
 			};
+			if (payload.type === "view_submission" || payload.type === "view_closed") {
+				if (payload.view?.callback_id !== FEEDBACK_MODAL) return;
+				const sub = readFeedbackSubmission(payload.view);
+				if (!sub) return;
+				await this.onFeedback?.({
+					sessionName: sub.sessionName,
+					positive: false,
+					text: sub.text,
+					wasBot: true,
+					detail: payload.type === "view_submission" ? sub.detail : undefined,
+				});
+				return;
+			}
+			const feedback = payload.actions?.find((a) => a.action_id === FEEDBACK_ACTION);
+			if (payload.type === "block_actions" && feedback && payload.channel?.id && payload.user?.id) {
+				await this.handleFeedbackButton({
+					channel: payload.channel.id,
+					user: payload.user.id,
+					positive: feedback.value === "good",
+					text: (payload.message?.text ?? "").replace(/,? with interactive elements$/, ""),
+					triggerId: payload.trigger_id,
+				}).catch((error) => log.logWarning("Feedback button failed", String(error)));
+				return;
+			}
 			if (payload.type !== "block_actions" || !this.onBlockAction) return;
 			const userId = payload.user?.id ?? "";
 			const userName = payload.user?.username || payload.user?.name || userId;
@@ -634,10 +661,7 @@ export class MomBot {
 			if (!["+1", "-1"].includes(e.reaction)) return;
 			if (e.user === this.botUserId || e.item.type !== "message") return;
 
-			const isDm = e.item.channel.startsWith("D");
-			const sessionName = isDm
-				? "@" + (await this.getUserInfo(e.user)).userName
-				: "#" + (await this.resolveChannelName(e.item.channel));
+			const sessionName = await this.sessionNameFor(e.item.channel, e.user);
 
 			let reactedText = "";
 			let wasBot = false;
@@ -698,6 +722,39 @@ export class MomBot {
 			attachments,
 			isBot: false,
 		});
+	}
+
+	async sessionNameFor(channel: string, user: string): Promise<string> {
+		return channel.startsWith("D")
+			? "@" + (await this.getUserInfo(user)).userName
+			: "#" + (await this.resolveChannelName(channel));
+	}
+
+	async postText(channel: string, text: string): Promise<void> {
+		await this.webClient.chat.postMessage({ channel, text });
+	}
+
+	private async handleFeedbackButton(input: {
+		channel: string;
+		user: string;
+		positive: boolean;
+		text: string;
+		triggerId?: string;
+	}): Promise<void> {
+		const sessionName = await this.sessionNameFor(input.channel, input.user);
+		if (input.positive || !input.triggerId) {
+			await this.onFeedback?.({ sessionName, positive: input.positive, text: input.text, wasBot: true });
+			return;
+		}
+		try {
+			await this.webClient.views.open({
+				trigger_id: input.triggerId,
+				view: { ...feedbackModal({ sessionName, text: input.text }), notify_on_close: true } as any,
+			});
+		} catch (error) {
+			log.logWarning("Feedback modal failed", String(error));
+			await this.onFeedback?.({ sessionName, positive: false, text: input.text, wasBot: true });
+		}
 	}
 
 	/** Feed a button click back to the agent as a new turn in the card's thread. */
@@ -987,6 +1044,7 @@ export class MomBot {
 				if (ts) await this.store.logBotResponse(event.channel, text, ts);
 			},
 			warn: (message) => log.logWarning(message),
+			finalBlocks: [feedbackBlock()],
 			onTurnStart: async (prompt) => this.agentSessions?.turnStarted(event.channel, threadTs, prompt),
 			onTurnEnd: async (prompt, answer) => this.agentSessions?.turnEnded(event.channel, threadTs, prompt, answer),
 		});

@@ -224,6 +224,12 @@ Exit: Stop works from the UI during a tool call; `pm2 restart` mid-turn leaves t
 3. **Feedback buttons.** Add a `context_actions` block with `feedback_buttons` to every finished agent reply, attached at `stopStream`. Route the `block_actions` to the existing `onFeedback` → `applyFeedbackToScratchpad`, and open a modal on 👎 to collect details. That needs `views.open` and a `view_submission` handler on the `interactive` socket event. Keep reaction feedback working.
 4. **`card-actions.ts` / `dispatchClickTurn`.** Clicks on cards inside a session thread become new turns in *that* session (pass the session thread). Check that `thread_ts` resolution still holds when the card is the stream message itself.
 
+**Status (2026-12-10): built, being tested on staging.**
+- `src/slack/agent-home.ts`: suggested prompts (a folder's `prompts.json` first, then one prompt for the user's first enabled click, then defaults; at most 4, re-sent at most every 10 minutes per user), the one-time welcome (stored in `<stateDir>/agent-home.json`), the feedback block and the 👎 modal.
+- Finished agent replies get a `context_actions` → `feedback_buttons` block at `stopStream`. Verified live: the streamed text stays and the block sits below it. Slack adds ", with interactive elements" to the message text, which is stripped before saving feedback.
+- 👍 saves feedback straight away. 👎 opens a modal; Send saves the reason with the note, and Skip (`view_closed`) saves the 👎 without one. If the modal can't open, the 👎 is saved directly. Reaction feedback still works.
+- Card clicks: `dispatchClickTurn` already uses `thread_ts ?? messageTs`, so a click on a card in a session thread, including one attached to the stream message, continues that session. No change was needed.
+
 ## Phase 6: Context awareness
 
 1. **`app_context_changed`.** Keep an in-memory `Map<userId, { entities, at }>` with a short TTL. Also read `app_context` off `message.im` / `app_home_opened` payloads once subscribed.

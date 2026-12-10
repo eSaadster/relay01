@@ -65,4 +65,9 @@ describe("applyFeedbackToScratchpad", () => {
 		expect(snippet).not.toContain("\t");
 		expect(snippet.startsWith("line one line two")).toBe(true);
 	});
+
+	it("appends the user's reason to negative feedback", () => {
+		const result = applyFeedbackToScratchpad(emptyScratchpad(), false, "answer", "  too long\n ");
+		expect(result.critical[0]).toBe('👎 User disliked this response — avoid repeating: "answer" — user said: "too long"');
+	});
 });
