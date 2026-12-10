@@ -2,6 +2,8 @@ import { SocketModeClient } from "@slack/socket-mode";
 import { type ConversationsHistoryResponse, WebClient } from "@slack/web-api";
 import { readFileSync } from "fs";
 import { basename } from "path";
+import { AgentApi } from "./agent-api.js";
+import { AGENT_EVENT_TYPES, type AgentEvent, parseAgentEvent } from "./agent-events.js";
 import * as log from "./log.js";
 import { splitSlackText } from "./split-message.js";
 import { type CardMetadata, clickPrompt } from "./live-card.js";
@@ -98,6 +100,7 @@ export type BlockActionEvent = {
 	metadata?: unknown;
 };
 export type OnBlockAction = (e: BlockActionEvent) => Promise<void>;
+export type OnAgentEvent = (e: AgentEvent) => Promise<void>;
 
 export interface MomBotConfig {
 	appToken: string;
@@ -106,6 +109,7 @@ export interface MomBotConfig {
 	onFeedback?: OnFeedback;
 	onBlockAction?: OnBlockAction;
 	onSlashCommand?: OnSlashCommand;
+	onAgentEvent?: OnAgentEvent;
 	durable?: DurableIntake;
 }
 
@@ -125,6 +129,8 @@ export class MomBot {
 	private webClient: WebClient;
 	private handler: MomHandler;
 	private botUserId: string | null = null;
+	private teamId: string | null = null;
+	private agentApiInstance: AgentApi | null = null;
 	public readonly store: ChannelStore;
 	private userCache: Map<string, { userName: string; displayName: string }> = new Map();
 	private channelCache: Map<string, string> = new Map(); // id -> name
@@ -137,6 +143,7 @@ export class MomBot {
 	private onFeedback?: OnFeedback;
 	private onBlockAction?: OnBlockAction;
 	private onSlashCommand?: OnSlashCommand;
+	private onAgentEvent?: OnAgentEvent;
 	private durable?: DurableIntake;
 
 	constructor(handler: MomHandler, config: MomBotConfig) {
@@ -145,6 +152,7 @@ export class MomBot {
 		this.onFeedback = config.onFeedback;
 		this.onBlockAction = config.onBlockAction;
 		this.onSlashCommand = config.onSlashCommand;
+		this.onAgentEvent = config.onAgentEvent;
 		this.socketClient = new SocketModeClient({ appToken: config.appToken });
 		this.webClient = new WebClient(config.botToken);
 		this.store = new ChannelStore({
@@ -241,6 +249,14 @@ export class MomBot {
 	 */
 	getWebClient(): WebClient {
 		return this.webClient;
+	}
+
+	agentApi(): AgentApi {
+		if (!this.agentApiInstance) {
+			if (!this.teamId) throw new Error("agentApi() called before prepare()");
+			this.agentApiInstance = new AgentApi(this.webClient, this.teamId);
+		}
+		return this.agentApiInstance;
 	}
 
 	/**
@@ -369,6 +385,19 @@ export class MomBot {
 	}
 
 	private setupEventHandlers(): void {
+		for (const type of AGENT_EVENT_TYPES) {
+			this.socketClient.on(type, async ({ event, ack }) => {
+				await ack();
+				const parsed = parseAgentEvent(event);
+				if (!parsed || !this.onAgentEvent) return;
+				try {
+					await this.onAgentEvent(parsed);
+				} catch (error) {
+					log.logWarning(`Agent event ${type} handler failed`, String(error));
+				}
+			});
+		}
+
 		// Handle @mentions in channels
 		this.socketClient.on("app_mention", async ({ event, ack }) => {
 			await ack();
@@ -1051,6 +1080,7 @@ export class MomBot {
 	async prepare(): Promise<void> {
 		const auth = await this.webClient.auth.test();
 		this.botUserId = auth.user_id as string;
+		this.teamId = (auth.team_id as string) ?? null;
 
 		// Fetch channels and users in parallel
 		await Promise.all([this.fetchChannels(), this.fetchUsers()]);

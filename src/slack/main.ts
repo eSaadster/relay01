@@ -21,6 +21,8 @@ import { loadScratchpad, saveScratchpad } from "../auto-reply/pi-agent-scratchpa
 import { applyFeedbackToScratchpad } from "../auto-reply/feedback.js";
 import { buildDurableSetup } from "../auto-reply/durable-setup.js";
 import { channelOf, DurableSlack, EVENT_KIND, NOTE_KIND } from "./durable-slack.js";
+import { parseAgentMode } from "./agent-mode.js";
+import type { AgentEvent } from "./agent-events.js";
 
 const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN || process.env.MOM_SLACK_APP_TOKEN;
 const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN || process.env.MOM_SLACK_BOT_TOKEN;
@@ -71,6 +73,14 @@ const piTimeoutMs = Number(process.env.PI_TIMEOUT_MS) || 120000;
 const activeRuns = new Set<string>();
 
 const durable = DurableSlack.fromEnv();
+const agentMode = parseAgentMode(process.env.SLACK_AGENT_MODE);
+console.log(`[agent] Mode: ${agentMode}`);
+
+async function onAgentEvent(e: AgentEvent): Promise<void> {
+	const where = "threadTs" in e ? `${e.channel}:${e.threadTs}` : (e.channel ?? "-");
+	const extra = e.kind === "title_changed" ? ` "${e.title}"` : "entities" in e ? ` entities=${e.entities.length}` : "";
+	console.log(`[agent] ${e.kind} ${where} user=${"user" in e ? (e.user ?? "-") : "-"}${extra}`);
+}
 
 async function handleMessage(ctx: SlackContext, source: "channel" | "dm"): Promise<void> {
 	const channelId = ctx.message.channel;
@@ -309,6 +319,7 @@ async function handleSlashCommand(e: SlashCommandEvent, respond: SlashRespond): 
 			const lines = [
 				"*relay01 status*",
 				`Model: \`${process.env.PI_AGENT_MODEL ?? "default"}\``,
+				`Agent mode: \`${agentMode}\``,
 				`Active runs: ${activeRuns.size}${activeRuns.size > 0 ? ` (${[...activeRuns].join(", ")})` : ""}`,
 				`Clicks scheduled: ${clicks.length}`,
 				`Events active: ${events.length}`,
@@ -439,6 +450,7 @@ const bot = new MomBot(
 			});
 		},
 		onSlashCommand: handleSlashCommand,
+		onAgentEvent,
 		durable,
 	},
 );

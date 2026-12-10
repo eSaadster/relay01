@@ -7,6 +7,7 @@ features:
     home_tab_enabled: false
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
+    agent_tasks_enabled: true
   bot_user:
     display_name: relay01-staging
     always_online: true
@@ -36,6 +37,9 @@ oauth_config:
 settings:
   event_subscriptions:
     bot_events:
+      - agent_session_stopped
+      - agent_session_title_changed
+      - app_context_changed
       - app_home_opened
       - app_mention
       - message.channels

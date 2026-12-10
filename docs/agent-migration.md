@@ -91,6 +91,8 @@ Exit: staging app answers a DM through the legacy renderer, the spike answers ar
 
 ## Phase 1: Foundations
 
+**Status (2026-12-10): done**, except the channel streaming test (waiting on a private test channel) and confirming that `app_context_changed`/`agent_session_title_changed` arrive. Code: `src/slack/agent-mode.ts`, `agent-api.ts`, `agent-events.ts`; manifests in `manifests/`. Mode is read from env in `main.ts` (not `src/config/`, which holds `relay01.json`). With the mode set, the new events are only logged (`[agent] …`) until Phase 2+.
+
 1. **Manifest as code.** Add `manifests/prod.yaml` and `manifests/staging.yaml` (no tokens), checked in:
    - `features.agent_view`, App Home with the Messages tab on, bot user;
    - scopes: everything in the README list plus `assistant:write`, `commands`, and `chat:write.customize` if we keep custom names;
