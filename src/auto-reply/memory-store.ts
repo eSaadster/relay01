@@ -12,11 +12,26 @@
 //
 // Each scope has the same layout: MEMORY.md (consolidated, injected),
 // pending.jsonl (proposal inbox), pending.archive.jsonl (audit trail).
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { logVerbose } from "../globals.js";
+import {
+  type BankFile,
+  bankConsolidate,
+  bankPendingCount,
+  bankPropose,
+  bankRecall,
+  bankReflect,
+  formatHit,
+  importLegacy,
+  type Llm,
+  memoryBankEnabled,
+  type RecallHit,
+  type RecallOptions,
+} from "./memory-bank.js";
 
 export const MEMORY_BASE = path.join(os.homedir(), "relay01", "memory");
 
@@ -57,6 +72,54 @@ function scopeKey(scope: MemoryScope): string {
 
 function memoryPath(scope: MemoryScope): string {
   return path.join(scopeDir(scope), "MEMORY.md");
+}
+
+// ============================================================================
+// Memory bank (USE_MEMORY_BANK=true): see memory-bank.ts
+// ============================================================================
+
+function bankFile(scope: MemoryScope): BankFile {
+  return {
+    bank: scopeKey(scope),
+    kind: scope.kind,
+    file: memoryPath(scope),
+    header: scope.kind === "global" ? "# Global memory" : `# Memory for ${scope.userId}`,
+  };
+}
+
+/** Bank for a scope, importing the scope's legacy files on first use. */
+function openBank(scope: MemoryScope): BankFile {
+  const target = bankFile(scope);
+  importLegacy(target, pendingPath(scope));
+  return target;
+}
+
+/** Recall across scopes (memory bank only). */
+export async function recallMemory(
+  scopes: MemoryScope[],
+  query: string,
+  opts: RecallOptions = {},
+): Promise<RecallHit[]> {
+  return bankRecall(
+    scopes.map((s) => openBank(s).bank),
+    query,
+    opts,
+  );
+}
+
+/** Reason over recalled memories with an LLM (memory bank only). */
+export async function reflectMemory(
+  scopes: MemoryScope[],
+  question: string,
+  llm: Llm,
+  opts: RecallOptions = {},
+): Promise<{ answer: string; hits: RecallHit[] }> {
+  return bankReflect(
+    scopes.map((s) => openBank(s).bank),
+    question,
+    llm,
+    opts,
+  );
 }
 
 function pendingPath(scope: MemoryScope): string {
@@ -190,7 +253,11 @@ export async function searchMemoryFacts(
   scope: MemoryScope,
   query: string,
   limit = 20,
+  range: Pick<RecallOptions, "from" | "to"> = {},
 ): Promise<string[]> {
+  if (memoryBankEnabled()) {
+    return (await recallMemory([scope], query, { limit, ...range })).map(formatHit);
+  }
   const facts = await readMemoryFacts(scope);
   const needle = query.trim().toLowerCase();
   if (!needle) return facts.slice(0, limit);
@@ -215,6 +282,7 @@ export async function searchMemoryFacts(
  * far a just-written fact is from being consolidated into MEMORY.md.
  */
 export async function pendingCount(scope: MemoryScope): Promise<number> {
+  if (memoryBankEnabled()) return bankPendingCount(openBank(scope).bank);
   return (await readPending(scope)).length;
 }
 
@@ -256,6 +324,19 @@ function withScopeLock<T>(scope: MemoryScope, fn: () => Promise<T>): Promise<T> 
 async function proposeFacts(scope: MemoryScope, facts: ProposedFact[]): Promise<void> {
   const clean = facts.filter((f) => f.text.trim());
   if (clean.length === 0) return;
+
+  if (memoryBankEnabled()) {
+    bankPropose(
+      openBank(scope).bank,
+      clean.map((f) => ({
+        id: f.id ?? `p:${createHash("sha1").update(`${f.sourceSession}|${f.timestamp}|${f.text}`).digest("hex").slice(0, 16)}`,
+        text: f.text,
+        source: f.sourceSession,
+        timestamp: f.timestamp,
+      })),
+    );
+    return;
+  }
 
   const added = await withScopeLock(scope, async () => {
     const seen = clean.some((f) => f.id) ? await proposalIds(scope) : new Set<string>();
@@ -379,6 +460,9 @@ async function consolidateMemory(
   scope: MemoryScope,
   llm: (prompt: string) => Promise<string>,
 ): Promise<void> {
+  if (memoryBankEnabled()) {
+    return bankConsolidate(openBank(scope), llm, CONSOLIDATE_THRESHOLD[scope.kind], true);
+  }
   const pending = await readPending(scope);
   if (pending.length === 0) return;
 
@@ -449,6 +533,9 @@ async function maybeConsolidate(
   scope: MemoryScope,
   llm: (prompt: string) => Promise<string>,
 ): Promise<void> {
+  if (memoryBankEnabled()) {
+    return bankConsolidate(openBank(scope), llm, CONSOLIDATE_THRESHOLD[scope.kind]);
+  }
   const pending = await readPending(scope);
   const threshold = CONSOLIDATE_THRESHOLD[scope.kind];
   if (pending.length < threshold) {

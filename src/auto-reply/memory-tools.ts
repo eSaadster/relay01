@@ -17,7 +17,7 @@
 import { createHash } from "node:crypto";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Type } from "@sinclair/typebox";
-
+import { formatHit, memoryBankEnabled } from "./memory-bank.js";
 import {
   consolidateThreshold,
   type MemoryScope,
@@ -26,6 +26,7 @@ import {
   pendingCount,
   proposeGlobalFacts,
   proposeUserFacts,
+  reflectMemory,
   searchMemoryFacts,
 } from "./memory-store.js";
 
@@ -104,7 +105,28 @@ const memoryQuerySchema = Type.Object({
       description: `Max facts per scope (default ${DEFAULT_LIMIT})`,
     }),
   ),
+  from: Type.Optional(
+    Type.String({
+      description:
+        "Only memories from on or after this ISO date, e.g. 2026-06-01",
+    }),
+  ),
+  to: Type.Optional(
+    Type.String({
+      description:
+        "Only memories from on or before this ISO date, e.g. 2026-06-30",
+    }),
+  ),
 });
+
+function validRange(params: { from?: string; to?: string }): string | null {
+  for (const v of [params.from, params.to]) {
+    if (v !== undefined && Number.isNaN(Date.parse(v))) {
+      return `Not a valid ISO date: ${v}`;
+    }
+  }
+  return null;
+}
 
 export function createMemoryQueryTool(
   ctx: MemoryToolContext,
@@ -124,6 +146,9 @@ export function createMemoryQueryTool(
         return text("action 'search' requires a non-empty query.");
       }
       const limit = Math.max(1, Math.min(params.limit ?? DEFAULT_LIMIT, 100));
+      const rangeError = validRange(params);
+      if (rangeError) return text(rangeError);
+      const range = { from: params.from, to: params.to };
 
       const wanted: Array<"global" | "user"> =
         requested === "all" ? ["global", "user"] : [requested];
@@ -137,7 +162,12 @@ export function createMemoryQueryTool(
           if (requested !== "all") return text(resolved.error);
           continue;
         }
-        const facts = await searchMemoryFacts(resolved.scope, query, limit);
+        const facts = await searchMemoryFacts(
+          resolved.scope,
+          query,
+          limit,
+          range,
+        );
         const label = name === "global" ? "Global memory" : "User memory";
         sections.push(
           facts.length
@@ -177,7 +207,10 @@ export function createMemoryWriteTool(
     description:
       "Propose durable facts for shared memory. Facts enter a review inbox and are merged into memory by a later consolidation pass, so they will not appear immediately. Use only for information that stays true across sessions — not one-off tasks or session chatter.",
     parameters: memoryWriteSchema,
-    execute: async (toolCallId, params): Promise<AgentToolResult<undefined>> => {
+    execute: async (
+      toolCallId,
+      params,
+    ): Promise<AgentToolResult<undefined>> => {
       if (!enabled()) return text(DISABLED_MESSAGE);
 
       const facts = params.facts
@@ -211,7 +244,8 @@ export function createMemoryWriteTool(
       const threshold = consolidateThreshold(scope);
 
       // Consolidation is an LLM call; never let it block or fail the tool.
-      if (ctx.consolidateLlm && pending >= threshold) {
+      // The memory bank retains right away so facts are recallable soon.
+      if (ctx.consolidateLlm && (pending >= threshold || memoryBankEnabled())) {
         const llm = ctx.consolidateLlm;
         const run =
           scope.kind === "global"
@@ -233,6 +267,85 @@ export function createMemoryWriteTool(
   };
 }
 
+// ============================================================================
+// memory_reflect (memory bank only)
+// ============================================================================
+
+const memoryReflectSchema = Type.Object({
+  question: Type.String({
+    description:
+      "What to think about, e.g. 'What risks does the launch face?' or 'How have this user's priorities changed?'",
+  }),
+  scope: Type.Optional(
+    Type.Union(
+      [Type.Literal("global"), Type.Literal("user"), Type.Literal("all")],
+      { description: "Which memory to reason over (default 'all')" },
+    ),
+  ),
+  from: Type.Optional(
+    Type.String({ description: "Only memories on or after this ISO date" }),
+  ),
+  to: Type.Optional(
+    Type.String({ description: "Only memories on or before this ISO date" }),
+  ),
+});
+
+export function createMemoryReflectTool(
+  ctx: MemoryToolContext,
+): AgentTool<typeof memoryReflectSchema, undefined> {
+  return {
+    name: "memory_reflect",
+    label: "Reflect on Memory",
+    description:
+      "Reason over everything remembered to answer a question that needs synthesis rather than lookup: patterns, causes, changes over time, risks. Slower than memory_query; use memory_query for simple lookups.",
+    parameters: memoryReflectSchema,
+    execute: async (_id, params): Promise<AgentToolResult<undefined>> => {
+      if (!enabled()) return text(DISABLED_MESSAGE);
+      if (!memoryBankEnabled())
+        return text(
+          "memory_reflect needs the memory bank. Set USE_MEMORY_BANK=true to use it.",
+        );
+      if (!ctx.consolidateLlm)
+        return text("No LLM is available for reflection in this session.");
+      const question = params.question.trim();
+      if (!question) return text("A question is required.");
+      const rangeError = validRange(params);
+      if (rangeError) return text(rangeError);
+
+      const requested = params.scope ?? "all";
+      const wanted: Array<"global" | "user"> =
+        requested === "all" ? ["global", "user"] : [requested];
+      const scopes: MemoryScope[] = [];
+      for (const name of wanted) {
+        const resolved = resolveScope(ctx, name);
+        if ("error" in resolved) {
+          if (requested !== "all") return text(resolved.error);
+          continue;
+        }
+        scopes.push(resolved.scope);
+      }
+
+      const { answer, hits } = await reflectMemory(
+        scopes,
+        question,
+        ctx.consolidateLlm,
+        {
+          from: params.from,
+          to: params.to,
+        },
+      );
+      const sources = hits.length
+        ? `\n\n## Memories considered\n${hits.map((h, i) => `[${i + 1}] ${formatHit(h)}`).join("\n")}`
+        : "";
+      return text(`${answer}${sources}`);
+    },
+  };
+}
+
 export function createMemoryTools(ctx: MemoryToolContext): AgentTool<any>[] {
-  return [createMemoryQueryTool(ctx), createMemoryWriteTool(ctx)];
+  return [
+    createMemoryQueryTool(ctx),
+    createMemoryWriteTool(ctx),
+    createMemoryReflectTool(ctx),
+  ];
 }

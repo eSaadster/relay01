@@ -2217,6 +2217,7 @@ const NOT_REPLAYABLE = new Set([
   "canvas_create",
   "canvas_edit",
   "memory_write",
+  "memory_reflect",
 ]);
 
 export async function runSessionTool(

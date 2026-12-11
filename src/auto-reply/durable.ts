@@ -88,6 +88,7 @@ const REPLAY_SAFE = new Set([
   "agent_status",
   "memory_query",
   "memory_write",
+  "memory_reflect",
   "do_list_apps",
   "do_app_logs",
   "do_app_spec",
