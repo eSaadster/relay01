@@ -31,6 +31,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { logVerbose } from "../globals.js";
+import { embedLocal, LOCAL_EMBEDDER_ID } from "./memory-embed.js";
 
 export type Llm = (prompt: string) => Promise<string>;
 export type FactKind = "world" | "experience";
@@ -178,7 +179,11 @@ function withBankLock<T>(bank: string, fn: () => Promise<T>): Promise<T> {
 }
 
 // ============================================================================
-// Embeddings (optional): MEMORY_EMBEDDINGS=gemini with GEMINI_API_KEY
+// Embeddings (optional)
+//   MEMORY_EMBEDDINGS=local   OmniDeBERTa on this machine (memory-embed.ts)
+//   MEMORY_EMBEDDINGS=gemini  Google's API with GEMINI_API_KEY
+// Stored vectors are tagged with the embedder that made them; switching
+// embedders clears them and they are rebuilt on the next consolidation.
 // ============================================================================
 
 const EMBED_MODEL = "gemini-embedding-001";
@@ -196,12 +201,73 @@ export function setEmbedder(fn: Embedder | undefined): void {
   embedderOverride = fn;
 }
 
+/** Which embedder is configured, or null when semantic recall is off. */
+export function embedderId(): string | null {
+  if (embedderOverride) return "test";
+  const mode = process.env.MEMORY_EMBEDDINGS;
+  if (mode === "local") return LOCAL_EMBEDDER_ID;
+  if (mode === "gemini" && process.env.GEMINI_API_KEY)
+    return `gemini:${EMBED_MODEL}:${EMBED_DIM}`;
+  return null;
+}
+
+/**
+ * Vectors from different models share no space, even at equal width.
+ * When the configured embedder changes, drop every stored vector.
+ */
+function syncEmbedder(): string | null {
+  const id = embedderId();
+  if (!id) return null;
+  const stored = getMeta("embedder");
+  if (stored === id) return id;
+  tx(() => {
+    if (stored) {
+      db().exec("UPDATE facts SET embedding = NULL");
+      db().exec("UPDATE observations SET embedding = NULL");
+      console.warn(
+        `[memory-bank] Embedder changed from ${stored} to ${id}; stored vectors cleared and will be rebuilt`,
+      );
+    }
+    setMeta("embedder", id);
+  });
+  return id;
+}
+
+// OmniDeBERTa scores unrelated text around 0.55-0.63 and related text from
+// about 0.68, so its floor sits between; Gemini scores lower overall. Within
+// the floor, keep only what is close to the best match.
+const SEMANTIC_FLOOR: Record<string, number> = { [LOCAL_EMBEDDER_ID]: 0.65 };
+const SEMANTIC_BAND = 0.1;
+
+/** Embed rows that have no vector yet, a batch per call. */
+export async function backfillEmbeddings(
+  bank: string,
+  max = 200,
+): Promise<number> {
+  if (!syncEmbedder()) return 0;
+  let done = 0;
+  for (const table of ["facts", "observations"] as const) {
+    const where = table === "observations" ? " AND status = 'active'" : "";
+    const rows = db()
+      .prepare(
+        `SELECT id, text FROM ${table} WHERE bank = ? AND embedding IS NULL${where} LIMIT ?`,
+      )
+      .all(bank, max - done) as Array<{ id: string; text: string }>;
+    done += await embedRows(table, rows);
+    if (done >= max) break;
+  }
+  if (done) logVerbose(`[memory-bank] Embedded ${done} row(s) for ${bank}`);
+  return done;
+}
+
 async function embed(
   texts: string[],
   task: EmbedTask,
 ): Promise<Float32Array[] | null> {
   if (texts.length === 0) return [];
   if (embedderOverride) return embedderOverride(texts, task);
+  if (process.env.MEMORY_EMBEDDINGS === "local")
+    return embedLocal(texts, task === "RETRIEVAL_QUERY" ? "query" : "document");
   const key = process.env.GEMINI_API_KEY;
   if (process.env.MEMORY_EMBEDDINGS !== "gemini" || !key) return null;
   try {
@@ -268,17 +334,22 @@ function dot(a: Float32Array, b: Float32Array): number {
 async function embedRows(
   table: "facts" | "observations",
   rows: Array<{ id: string; text: string }>,
-) {
-  if (rows.length === 0) return;
+): Promise<number> {
+  if (rows.length === 0 || !syncEmbedder()) return 0;
   const vectors = await embed(
     rows.map((r) => r.text),
     "RETRIEVAL_DOCUMENT",
   );
-  if (!vectors) return;
+  if (!vectors) return 0;
   const stmt = db().prepare(`UPDATE ${table} SET embedding = ? WHERE id = ?`);
+  let n = 0;
   rows.forEach((r, i) => {
-    if (vectors[i]) stmt.run(toBlob(vectors[i]), r.id);
+    if (vectors[i]) {
+      stmt.run(toBlob(vectors[i]), r.id);
+      n++;
+    }
   });
+  return n;
 }
 
 // ============================================================================
@@ -524,10 +595,19 @@ export async function bankRetain(bank: string, llm: Llm): Promise<number> {
 
 const RRF_K = 60;
 
-function ftsQuery(query: string): string | null {
+// Question words and fillers match nearly every fact; leave them out of OR queries.
+const STOPWORDS = new Set(
+  (
+    "a an and are as at be been but by can could did do does for from had has have how i if in " +
+    "is it its me my of on or our should so that the their them there these they this to us was " +
+    "we were what when where which who whom why will with would you your about any get got"
+  ).split(" "),
+);
+
+export function ftsQuery(query: string): string | null {
   const terms = [
     ...new Set(query.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? []),
-  ];
+  ].filter((t) => !STOPWORDS.has(t));
   return terms.length ? terms.map((t) => `"${t}"`).join(" OR ") : null;
 }
 
@@ -680,8 +760,10 @@ export async function bankRecall(
   }
 
   // 2. Semantic: cosine over stored embeddings
-  const withVec = [...facts, ...observations].some((r) => r.embedding);
-  if (withVec) {
+  const embedder = syncEmbedder();
+  const withVec =
+    !!embedder && [...facts, ...observations].some((r) => r.embedding);
+  if (withVec && embedder) {
     const q = (await embed([query], "RETRIEVAL_QUERY"))?.[0];
     if (q) {
       const scored: Array<[string, number]> = [];
@@ -692,10 +774,15 @@ export async function bankRecall(
         if (o.embedding)
           scored.push([`o:${o.id}`, dot(q, fromBlob(o.embedding))]);
       scored.sort((a, b) => b[1] - a[1]);
+      const best = scored[0]?.[1] ?? 0;
+      const cutoff = Math.max(
+        SEMANTIC_FLOOR[embedder] ?? 0.3,
+        best - SEMANTIC_BAND,
+      );
       lists.push(
         scored
           .slice(0, 50)
-          .filter(([, s]) => s > 0.3)
+          .filter(([, s]) => s >= cutoff)
           .map(([k]) => k),
       );
     }
@@ -1210,6 +1297,7 @@ export function bankConsolidate(
   return withBankLock(target.bank, async () => {
     syncMemoryFile(target.bank, target.file);
     await bankRetain(target.bank, llm);
+    await backfillEmbeddings(target.bank);
     const waiting = db()
       .prepare(
         "SELECT COUNT(*) AS n FROM facts WHERE bank = ? AND consolidated = 0",

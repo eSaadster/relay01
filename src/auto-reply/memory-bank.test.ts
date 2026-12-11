@@ -486,3 +486,59 @@ describe("memory-store with USE_MEMORY_BANK", () => {
     expect(await store.pendingCount({ kind: "global" })).toBe(0);
   });
 });
+
+describe("embedder bookkeeping", () => {
+  const topic = (t: string) =>
+    Float32Array.from(/coffee/i.test(t) ? [1, 0] : [0, 1]);
+
+  it("backfills rows that have no vector yet", async () => {
+    bank.bankPropose("global", [
+      { id: "1", text: "n", source: "#a", timestamp: "2026-01-01T00:00:00Z" },
+    ]);
+    const { llm } = fakeLlm({
+      retain: () => [{ source: 0, text: "The coffee machine broke." }],
+    });
+    await bank.bankRetain("global", llm); // no embedder yet: stored without a vector
+    let embedded = 0;
+    bank.setEmbedder(async (texts) => {
+      embedded += texts.length;
+      return texts.map(topic);
+    });
+    expect(await bank.backfillEmbeddings("global")).toBe(1);
+    expect(await bank.backfillEmbeddings("global")).toBe(0);
+    expect(embedded).toBe(1);
+  });
+
+  it("clears stored vectors when the embedder changes", async () => {
+    process.env.MEMORY_EMBEDDINGS = "local";
+    try {
+      bank.setEmbedder(async (texts) => texts.map(topic));
+      bank.bankPropose("global", [
+        { id: "1", text: "n", source: "#a", timestamp: "2026-01-01T00:00:00Z" },
+      ]);
+      const { llm } = fakeLlm({
+        retain: () => [{ source: 0, text: "The coffee machine broke." }],
+      });
+      await bank.bankRetain("global", llm); // embedded by "test"
+      bank.setEmbedder(undefined);
+      expect(bank.embedderId()).toBe("local:omnideberta-100m-a30m:768");
+      // Switching to the local model must not compare against the test vectors.
+      process.env.MEMORY_EMBED_MODEL_DIR = path.join(tmpHome, "no-model");
+      expect(await bank.bankRecall(["global"], "espresso")).toEqual([]);
+      bank.setEmbedder(async (texts) => texts.map(topic));
+      expect(await bank.backfillEmbeddings("global")).toBe(1);
+    } finally {
+      delete process.env.MEMORY_EMBEDDINGS;
+      delete process.env.MEMORY_EMBED_MODEL_DIR;
+    }
+  });
+});
+
+describe("ftsQuery", () => {
+  it("drops question words and fillers", () => {
+    expect(bank.ftsQuery("can I ship code over the holidays?")).toBe(
+      '"ship" OR "code" OR "over" OR "holidays"',
+    );
+    expect(bank.ftsQuery("who is it?")).toBeNull();
+  });
+});
