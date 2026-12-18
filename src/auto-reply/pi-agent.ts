@@ -786,7 +786,7 @@ export class PiAgentManager {
 
       // Success - evict agent
       instance.agent.abort();
-      this.agents.delete(sessionName);
+      this.evict(sessionName, instance);
       logVerbose(`Summarized and evicted session for ${sessionName}`);
     } catch (err) {
       instance.retryCount = (instance.retryCount ?? 0) + 1;
@@ -802,9 +802,13 @@ export class PiAgentManager {
           `[pi-agent] WARNING: Summarization failed twice for ${sessionName}, evicting without save: ${err}`
         );
         instance.agent.abort();
-        this.agents.delete(sessionName);
+        this.evict(sessionName, instance);
       }
     }
+  }
+
+  private evict(sessionName: string, instance: AgentInstance): void {
+    if (this.agents.get(sessionName) === instance) this.agents.delete(sessionName);
   }
 
   async prompt(
@@ -1079,7 +1083,7 @@ export class PiAgentManager {
         console.warn(`[pi-agent] WARNING: Summarization failed during reset for ${sessionName}: ${err}`);
       } finally {
         instance.agent.abort();
-        this.agents.delete(sessionName);
+        this.evict(sessionName, instance);
         this.pendingResets.delete(sessionName);
         logVerbose(`Reset complete for ${sessionName}, agent evicted`);
       }

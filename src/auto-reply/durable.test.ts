@@ -177,6 +177,28 @@ async function runAcrossRestart(toolName: string) {
 }
 
 describe("DurableHost", () => {
+  it("keeps a re-attached session's extension when an earlier detach finishes after the attach", async () => {
+    const host = await openHost();
+    const { key } = await host.ensureSession({ channel: "C1", user: "U1", isDm: false, folder: "#general" });
+    await host.attach(key, setup());
+    await host.resume();
+
+    const detaching = host.detach(key);
+    const attaching = host.attach(key, { ...setup(), systemPrompt: "SECOND-PROMPT" });
+    await detaching;
+    const runtime = await attaching;
+
+    const prompts: string[] = [];
+    faux.setResponses([
+      (context: TranscriptContext) => {
+        prompts.push(systemText(context));
+        return fauxAssistantMessage("ok");
+      },
+    ]);
+    await ask(runtime, "hi");
+    expect(prompts[0]).toContain("SECOND-PROMPT");
+  });
+
   it("injects global memory everywhere, user memory only in its owner's DM, and the session's critical bullets", async () => {
     put(join(home, "relay01/memory/global/MEMORY.md"), "- GLOBAL-FACT-1");
     put(join(home, "relay01/memory/users/U1/MEMORY.md"), "- USER-FACT");

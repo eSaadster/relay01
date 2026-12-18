@@ -90,7 +90,7 @@ interface PendingApproval {
   sessionName: string;
   channel: string;
   threadTs?: string;
-  ts: string;
+  ts: Promise<string>;
   summary: string;
   timer: NodeJS.Timeout;
 }
@@ -172,20 +172,31 @@ export class ApprovalManager {
     ];
 
     if (thread) await this.config.onWait?.(thread.channel, thread.threadTs, true).catch(() => {});
-    const posted = await this.config.webClient.chat.postMessage({
-      channel,
-      ...(thread ? { thread_ts: thread.threadTs } : {}),
-      text: `Approval required: ${args.descriptor}`,
-      blocks: blocks as any,
-    });
-    const ts = posted.ts as string;
+    const ts = this.config.webClient.chat
+      .postMessage({
+        channel,
+        ...(thread ? { thread_ts: thread.threadTs } : {}),
+        text: `Approval required: ${args.descriptor}`,
+        blocks: blocks as any,
+      })
+      .then((posted) => posted.ts as string);
 
-    return new Promise<ApprovalOutcome>((resolve) => {
+    const outcome = new Promise<ApprovalOutcome>((resolve) => {
       const timer = setTimeout(() => {
         this.finish(id, { approved: false, timedOut: true });
       }, args.timeoutSeconds * 1000);
       this.pending.set(id, { resolve, sessionName: args.sessionName, channel, threadTs: thread?.threadTs, ts, summary: args.summary, timer });
     });
+    try {
+      await ts;
+    } catch (err) {
+      const p = this.pending.get(id);
+      if (p) clearTimeout(p.timer);
+      this.pending.delete(id);
+      if (thread) await this.config.onWait?.(thread.channel, thread.threadTs, false).catch(() => {});
+      throw err;
+    }
+    return outcome;
   }
 
   /**
@@ -226,7 +237,7 @@ export class ApprovalManager {
     try {
       await this.config!.webClient.chat.update({
         channel: p.channel,
-        ts: p.ts,
+        ts: await p.ts,
         text: status.replace(/[:*]/g, ""),
         blocks: [
           { type: "section", text: { type: "mrkdwn", text: `:lock: ${p.summary.slice(0, 2800)}` } },

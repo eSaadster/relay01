@@ -59,22 +59,30 @@ export async function loadClickState(
   return allStates[clickId] || null;
 }
 
+const stateWrites = new Map<string, Promise<void>>();
+
 /**
  * Save state for a specific click.
  */
-export async function saveClickState(
+export function saveClickState(
   ctx: ClickContext,
   state: ClickState
 ): Promise<void> {
-  await ensureClicksDir(ctx);
-
   const statePath = path.join(ctx.scratchpadPath, STATE_FILE);
-  const allStates = await loadClicksState(ctx);
-
-  allStates[state.clickId] = state;
-
-  await fs.writeFile(statePath, JSON.stringify(allStates, null, 2));
-  logVerbose(`Saved state for click ${state.clickId}`);
+  const write = async () => {
+    await ensureClicksDir(ctx);
+    const allStates = await loadClicksState(ctx);
+    allStates[state.clickId] = state;
+    await fs.writeFile(statePath, JSON.stringify(allStates, null, 2));
+    logVerbose(`Saved state for click ${state.clickId}`);
+  };
+  const run = (stateWrites.get(statePath) ?? Promise.resolve()).then(write, write);
+  const settled = run.catch(() => {});
+  stateWrites.set(statePath, settled);
+  void settled.then(() => {
+    if (stateWrites.get(statePath) === settled) stateWrites.delete(statePath);
+  });
+  return run;
 }
 
 /**

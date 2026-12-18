@@ -977,11 +977,12 @@ export class DurableHost {
 
   async detach(key: string): Promise<void> {
     const runtime = this.runtimes.get(key);
+    const extension = this.extensions.get(key);
     this.runtimes.delete(key);
     await runtime?.close();
-    const extension = this.extensions.get(key);
+    if (!extension || this.extensions.get(key) !== extension) return;
     this.extensions.delete(key);
-    if (extension) this.registry.uninstall(extension);
+    this.registry.uninstall(extension);
   }
 
   existing(

@@ -88,7 +88,6 @@ export class ClickScheduler {
     }
 
     this.schedules.clear();
-    this.isRunning.clear();
     this.started = false;
 
     console.log("[clicks] Scheduler stopped");
@@ -117,7 +116,6 @@ export class ClickScheduler {
           schedule.handle.stop();
         }
         this.schedules.delete(key);
-        this.isRunning.delete(key);
       }
     }
 
@@ -245,7 +243,7 @@ export class ClickScheduler {
     } catch (err) {
       console.error(`[clicks] Error running ${key}:`, err);
     } finally {
-      this.isRunning.set(key, false);
+      this.isRunning.delete(key);
     }
   }
 

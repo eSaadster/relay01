@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { callDescriptor, matchesRule, requiresApproval, threadOf, type ApprovalConfig } from "./approvals.js";
+import type { WebClient } from "@slack/web-api";
+import { describe, expect, it, vi } from "vitest";
+import { ApprovalManager, callDescriptor, matchesRule, requiresApproval, threadOf, type ApprovalConfig } from "./approvals.js";
 
 describe("callDescriptor", () => {
   it("uses the lowercase tool name for plain tools", () => {
@@ -57,5 +58,30 @@ describe("threadOf", () => {
     expect(threadOf("D1:U1")).toBeUndefined();
     expect(threadOf("C1")).toBeUndefined();
     expect(threadOf(undefined)).toBeUndefined();
+  });
+});
+
+describe("ApprovalManager", () => {
+  it("honours a click that arrives before the post's response is handled", async () => {
+    let respond: (r: { ts: string }) => void = () => {};
+    const postMessage = vi.fn(() => new Promise<{ ts: string }>((resolve) => (respond = resolve)));
+    const update = vi.fn(async () => ({}));
+    const manager = new ApprovalManager();
+    manager.configure({
+      webClient: { chat: { postMessage, update } } as unknown as WebClient,
+      getSessionChannelId: async () => "C1",
+    });
+
+    const outcome = manager.requestApproval({ sessionName: "#s", descriptor: "bash", summary: "ls", timeoutSeconds: 60 });
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalled());
+    const call = postMessage.mock.calls[0] as unknown as [{ blocks: Array<{ elements?: Array<{ action_id?: string }> }> }];
+    const approve = call[0].blocks[2].elements?.[0].action_id ?? "";
+
+    const handled = manager.handleAction(approve, "dana");
+    respond({ ts: "1.5" });
+
+    await expect(handled).resolves.toBe(true);
+    await expect(outcome).resolves.toEqual({ approved: true, by: "dana" });
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ channel: "C1", ts: "1.5" }));
   });
 });
